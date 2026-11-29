@@ -85,12 +85,20 @@ def decode_response(result):
     return response
 
 
-def run_requests(items, output, timeout, config, system, schema, assess, *, dry_run=False):
+def run_requests(items, output, timeout, config, system, schema, assess, *, dry_run=False,
+                 expected_model_digest=None, reused_results=None, stop_on_connection_error=False):
+    reused_results = reused_results or {}
+    if (dry_run and reused_results) or not reused_results.keys() <= items.keys():
+        raise ValueError("Saved responses do not belong to this run.")
     index = []
     for key, (row, req) in items.items():
-        if (req["system"] != system or req["format"] != schema
-                or tuple(req["format"]["properties"]) != tuple(schema["properties"])):
+        response_schema = schema(row) if callable(schema) else schema
+        if (req["system"] != system or req["format"] != response_schema
+                or tuple(req["format"]["properties"]) != tuple(response_schema["properties"])):
             raise ValueError("Request prompt or schema does not match the run's declared prompt profile.")
+        saved = reused_results.get(key)
+        if saved and ("error" in saved or saved["issue_id"] != key or digest(saved["request"]) != digest(req)):
+            raise ValueError("Saved response does not match the request being retried.")
         index.append({"issue_id": key, "alert": row["alert"], "source": row["source"]["sha256"],
                       "request_sha256": digest(req)})
     config["cases"] = index
@@ -103,13 +111,21 @@ def run_requests(items, output, timeout, config, system, schema, assess, *, dry_
                    if (m.get("name") or m.get("model")) == MODEL]
         if len(matches) != 1 or not matches[0]:
             raise ValueError("Không xác định được digest model đã chọn trong Ollama.")
+        if expected_model_digest is not None and matches[0] != expected_model_digest:
+            raise ValueError("Digest model Ollama khác lượt phân loại đã lưu.")
         config["model_digest"] = matches[0]
     config["mode"] = "dry-run" if dry_run else "ollama"
     output.mkdir(parents=True, exist_ok=False)
     write(output / "manifest.json", config)
+    for n, key in enumerate(items, 1):
+        if key in reused_results:
+            write(output / f"case-{n:04d}.json", reused_results[key])
     for n, (key, (row, req)) in enumerate(items.items(), 1):
+        if key in reused_results:
+            continue
         dest = output / f"case-{n:04d}.json"
         result = {"issue_id": key, "request": req}
+        connection_error = None
         if not dry_run:
             start = time.monotonic()
             print(f"[{n}/{len(items)}] {key}", flush=True)
@@ -121,8 +137,14 @@ def run_requests(items, output, timeout, config, system, schema, assess, *, dry_
                 assess(result, row)
             except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
                 result["error"] = str(exc)
+                if stop_on_connection_error and isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+                    connection_error = exc
             result["elapsed_seconds"] = round(time.monotonic() - start, 3)
         write(dest, result)
+        if connection_error:
+            raise ConnectionError(
+                f"Ollama bị ngắt hoặc quá thời gian chờ. Đã lưu tiến độ tại {output}. {connection_error}"
+            ) from connection_error
     print(output)
 
 

@@ -36,7 +36,9 @@
       <tbody>
       {% for run in runs %}
       <tr>
-        <td><a class="run-link" href="{{ url_for('run_detail', name=run.name) }}">{{ run.name }}</a></td>
+        <td><a class="run-link" href="{{ url_for('run_detail', name=run.name) }}">{{ run.name }}</a>
+          {% if run.citation_review %}<br><small class="muted">Rà dẫn chứng</small>{% endif %}
+        </td>
         <td><span class="category cwe-{{ run.cwe }}">{{ run.category }}</span></td>
         <td>
           <div class="table-progress"><strong>{{ run.saved }} / {{ run.total }}</strong>

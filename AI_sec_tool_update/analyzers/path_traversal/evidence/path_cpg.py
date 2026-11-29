@@ -6,16 +6,25 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 
 from common.joern_project import snapshot_import
 from common.run_io import run_command
 
-from ..prepare_path_evidence import LOCAL_FLOW, PROBE, decode_sites
+from ..prepare_path_evidence import FACTORY_DISPATCH, LOCAL_FLOW, PROBE, decode_sites
 
 
 PATH_LIMIT = 8
 DISPLAY_PATHS = 2
 DISPLAY_STEPS = 6
+COLLECTION_STEP_PRIORITY = {
+    "list_get_by_index": 0, "map_get_by_key": 0,
+    "list_remove_index": 1, "map_put_for_key": 1, "list_append": 2,
+}
+NODE_PRIORITY = {"Return": 0, "Call": 1}
+PATH_BUILD_ROLES = {"path_construction", "lexical_normalization", "canonicalization", "basename_extraction"}
+MAX_PATH_CONTEXT_LINES = 12
+PROPERTY_LINE = re.compile(r"[ \t]*([A-Za-z0-9_.-]+)[ \t]*=[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)")
 OPERAND_MEANINGS = {
     "fixed_value": "Verified Java value: the exact file operand comes from fixed expressions on the modeled branches.",
     "configuration_value": "Verified Java value: the exact file operand depends only on fixed expressions and JVM "
@@ -35,18 +44,27 @@ HELPER_DECISIONS = {
 }
 
 
-def project_sites(files, root, graph, jars, *, value_facts=False):
+def project_sites(files, root, graph, jars, *, value_facts=False, properties=None, collection_steps=None):
     classes, empty = graph / "classes", graph / "empty"
     classes.mkdir()
     empty.mkdir()
     inputs = graph / "java-files.tsv"
     inputs.write_text("".join(f"{name}\t{root / name}\n" for name in files), encoding="utf-8")
-    run_command(["javac", "--release", "17", "-proc:none", "-d", str(classes), str(PROBE), str(LOCAL_FLOW)],
+    resource_index = graph / "factory-properties.tsv"
+    properties = properties or {}
+    with resource_index.open("x", encoding="utf-8") as stream:
+        for name, file in properties.items():
+            for number, line in enumerate(file["masked_source"].splitlines(), 1):
+                if match := PROPERTY_LINE.fullmatch(line):
+                    key, value = match.groups()
+                    stream.write(f"{name}\t{number}\t{key}\t{value}\n")
+    run_command(["javac", "--release", "17", "-proc:none", "-d", str(classes),
+                 str(PROBE), str(LOCAL_FLOW), str(FACTORY_DISPATCH)],
                 graph / "javac.log", 60, cwd=graph)
     output = run_command([
         "java", "-Dpath.evidence.projectSites=true", f"-Dpath.evidence.valueFacts={str(value_facts).lower()}",
         "-cp", str(classes), "PathEvidenceProbe", str(inputs),
-        os.pathsep.join(map(str, jars)) or str(empty), str(empty),
+        os.pathsep.join(map(str, jars)) or str(empty), str(empty), str(resource_index),
     ], graph / "java.log", 120, cwd=graph)
     header, *records = output.splitlines()
     sections = {}
@@ -64,12 +82,21 @@ def project_sites(files, root, graph, jars, *, value_facts=False):
     if sections.keys() != files.keys():
         raise ValueError("Java project probe did not cover the staged sources.")
     indexed = defaultdict(list)
-    lengths = {name: len(file["masked_source"].splitlines()) for name, file in files.items()}
+    lengths = {name: len(file["masked_source"].splitlines()) for name, file in (files | properties).items()}
     for name, section in sections.items():
-        core = [line for line in section if not line.startswith(("CTOR\t", "FACT\t"))]
+        core = [line for line in section if not line.startswith(("CTOR\t", "FACT\t", "COLLECTION\t"))]
         errors, found, uses = decode_sites("\n".join(core), lengths[name])
         if value_facts:
             add_probe_facts(section, found, uses, lengths)
+        if collection_steps is not None:
+            for record in section:
+                if not record.startswith("COLLECTION\t"):
+                    continue
+                _, position, role = record.split("\t")
+                position = int(position)
+                if not 1 <= position <= lengths[name] or role not in COLLECTION_STEP_PRIORITY:
+                    raise ValueError("Java collection step differs from its source coordinates or role.")
+                collection_steps.setdefault((name, position), set()).add(role)
         for site in found.values():
             indexed[name, site["line"], site["method"]].append(site)
     return errors, indexed
@@ -138,7 +165,9 @@ def locate_operands(row, indexed, *, value_facts=False):
         endpoint = (*key, index)
         proof = site.get("value_by_operand", {}).get(index)
         if value_facts and ambiguous_location:
-            if not proof or "constructor_code" not in site:
+            # Java has already selected a unique typed site. The constructor text
+            # identifies it in Joern even when the operand value is unresolved.
+            if "constructor_code" not in site:
                 continue
             endpoint = (*endpoint, site["constructor_code"])
         target = {**operation, "parameters": site["parameters"], "path_input": operand, "line": line, "api_line": key[1]}
@@ -202,28 +231,88 @@ def parse_query(output, sources, operands):
     return results, len(verified_sources)
 
 
-def compact_steps(nodes, code):
+def path_build_sites(indexed):
+    sites = defaultdict(list)
+    for (path, _, _), locations in indexed.items():
+        for location in locations:
+            if (location["role"] in PATH_BUILD_ROLES
+                    and 0 <= location["end_line"] - location["line"] < MAX_PATH_CONTEXT_LINES):
+                sites[path].append(location)
+    return sites
+
+
+def select_steps(steps, build_sites):
+    """Reserve space for the value change, the caller, and endpoint preparation."""
+    roles = [step.get("java_collection_operation_at_line", "") for step in steps]
+    read = next((i for i in reversed(range(len(steps))) if roles[i] in {"list_get_by_index", "map_get_by_key"}), None)
+    prior = None
+    if read is not None:
+        related = {"list_remove_index", "list_append"} if roles[read] == "list_get_by_index" else {"map_put_for_key"}
+        current = steps[read]
+        prior = min((i for i in range(read) if roles[i] in related
+                     and (steps[i]["path"], steps[i]["method"]) == (current["path"], current["method"])),
+                    key=lambda i: (COLLECTION_STEP_PRIORITY[roles[i]], -i), default=None)
+
+    transfers = [i for i in range(1, len(steps)) if steps[i]["node_type"] == "Call"
+                 and steps[i - 1]["node_type"] in {"Return", "MethodReturn"}
+                 and (steps[i]["path"], steps[i]["method"]) != (steps[i - 1]["path"], steps[i - 1]["method"])]
+    helper = transfers[-1] if transfers else None
+    region_start = helper + 1 if helper is not None else 0
+    construction = max(((i, site) for i in range(region_start, len(steps))
+                        for site in build_sites.get(steps[i]["path"], ())
+                        if site["line"] <= steps[i]["line"] <= site["end_line"]),
+                       key=lambda pair: (pair[1]["end_line"] > pair[1]["line"], pair[0]), default=None)
+    prepare = (construction[0] if construction else
+               next((i for i in reversed(range(region_start, len(steps))) if steps[i]["node_type"] == "Call"), None))
+    returned = next((i for i in reversed(range(helper or 0)) if steps[i]["node_type"] == "Return"), None)
+    entry = transfers[0] if len(transfers) > 1 else next((i for i, step in enumerate(steps)
+                                                        if step["node_type"] == "Call"), None)
+    chosen = dict.fromkeys(i for i in (read, prior, helper, prepare, returned, entry) if i is not None)
+    fallback = sorted(range(len(steps)), key=lambda i: (
+        COLLECTION_STEP_PRIORITY.get(roles[i], 3), NODE_PRIORITY.get(steps[i]["node_type"], 2), i,
+    ))
+    for i in fallback:
+        if len(chosen) == DISPLAY_STEPS:
+            break
+        chosen.setdefault(i, None)
+
+    context = None
+    if helper is not None:
+        steps[helper]["route_role"] = "helper_transfer"
+    if construction:
+        i, site = construction
+        steps[i]["route_role"] = "path_construction_context"
+        context = {"path": steps[i]["path"], "line": site["line"], "end_line": site["end_line"],
+                   "owner": site["owner"], "method": site["method"], "role": site["role"]}
+    return [steps[i] for i in sorted(chosen)], context
+
+
+def compact_steps(nodes, code, collection_steps, build_sites=None):
+    first, last = 1, len(nodes) - 1
+    while first < last and nodes[first][1:3] == nodes[0][1:3]:
+        first += 1
+    while first < last and nodes[last - 1][1:3] == nodes[-1][1:3]:
+        last -= 1
     steps, missing = [], 0
-    for _, path, line, method, kind in nodes:
+    for _, path, line, method, kind in nodes[first:last]:
         if path not in code or not 1 <= line <= len(code[path]) or not code[path][line - 1].strip():
             missing += 1
             continue
+        step = {"path": path, "line": line, "method": method, "node_type": kind}
+        roles = collection_steps.get((path, line), ())
+        if len(roles) == 1:
+            step["java_collection_operation_at_line"], = roles
         if not steps or (path, line) != (steps[-1]["path"], steps[-1]["line"]):
-            steps.append({"path": path, "line": line, "method": method, "node_type": kind})
+            steps.append(step)
+        elif NODE_PRIORITY.get(kind, 2) < NODE_PRIORITY.get(steps[-1]["node_type"], 2):
+            steps[-1] = step
     extra = max(0, len(steps) - DISPLAY_STEPS)
-    if extra:
-        # Preserve steps at both ends and prioritize source-file/method boundaries.
-        focused = {0, len(steps) - 1}
-        order = sorted(range(1, len(steps) - 1), key=lambda i: (
-            steps[i]["path"] == steps[i - 1]["path"], steps[i]["method"] == steps[i - 1]["method"], i,
-        ))
-        focused.update(order[:DISPLAY_STEPS - 2])
-        steps = [steps[i] for i in sorted(focused)]
-    return steps, extra, missing
+    steps, context = select_steps(steps, build_sites or {})
+    return steps, extra, missing, context
 
 
 def operand_value_view(origin, facts, code, reference):
-    steps, guards, header_flow, helper_branches = [], [], [], []
+    steps, guards, header_flow, helper_branches, boundary = [], [], [], [], []
     for file, line, _, role in facts:
         if role in {"excluded_branch", "excluded_helper_branch"}:
             continue
@@ -232,6 +321,9 @@ def operand_value_view(origin, facts, code, reference):
             continue
         ref = reference(file, line)
         step = {**ref, "role": role}
+        if role.startswith("path_boundary_"):
+            boundary.append(step)
+            continue
         steps.append(step)
         if role == "header_availability_guard_true":
             guards.append({**ref, "code": source_line})
@@ -241,10 +333,50 @@ def operand_value_view(origin, facts, code, reference):
             helper_branches.append({**ref, "decision": HELPER_DECISIONS[role], "code": source_line})
     roles = {step["role"] for step in steps}
     value = {"origin": origin, "meaning": OPERAND_MEANINGS[origin], "steps": steps}
+    if boundary:
+        real = any(step["role"] == "path_boundary_real_check" for step in boundary)
+        value["directory_check"] = {
+            "status": "checked_real_path_prefix" if real else "checked_lexical_path_prefix",
+            "finding": (
+                "Nhánh tới thao tác yêu cầu Path.startsWith(Path) trên giá trị đã gọi toRealPath và thư mục gốc. "
+                "Phân tích tĩnh giới hạn ở giá trị đã kiểm tra tại thời điểm đó."
+                if real else
+                "Nhánh tới thao tác yêu cầu Path.startsWith(Path) trên giá trị đã normalize và thư mục gốc. "
+                "Đây là kiểm tra theo thành phần đường dẫn; việc phân giải liên kết cần căn cứ riêng."
+            ),
+            "references": boundary,
+        }
+    elif origin in {"external_input_in_expression", "possible_external_input_in_expression"}:
+        uri_steps = [step for step in steps if step["role"] == "external_uri_path_component"]
+        if uri_steps:
+            value["directory_check"] = {
+                "status": "construction_only_in_trace",
+                "finding": "Bước dựng thành phần đường dẫn URI chỉ ghép các giá trị. "
+                           "Luồng đã xác minh chưa có kiểm tra giới hạn thư mục gắn với đối số tại thao tác tệp.",
+                "references": uri_steps,
+            }
+    if (origin in {"external_input_in_expression", "possible_external_input_in_expression"}
+            and "http_parameter_array_element" in roles
+            and roles.intersection({"http_parameter_map", "http_parameter_values"})):
+        value["request_parameter_route"] = {
+            "scope": "On a modeled branch where the request parameter array element can be read successfully.",
+            "finding": "Java follows the parameter value into the verified file operand. "
+                       "Directory containment requires separate evidence.",
+        }
     if "helper_return" in roles and any(role.startswith("actual_argument_") for role in roles):
         value["verified_helper_dependency"] = (
             "The modeled helper return carries a value from the listed actual argument at the call site."
         )
+    if "verified_dispatch_return" in roles:
+        value["resolved_dispatch"] = {
+            "scope": "Only implementations verified in the source snapshot and its pinned resource settings.",
+            "finding": "Java followed the return from each modeled receiver type using the actual arguments. "
+                       "A factory selection does not itself classify the file warning.",
+            "references": [step for step in steps if step["role"] in {
+                "factory_call", "factory_return_target", "factory_resource_target", "factory_reflective_class",
+                "verified_dispatch_return", "dispatch_target_method", "helper_return",
+            } or step["role"].startswith("actual_argument_")],
+        }
     flow_roles = Counter(step["role"] for step in header_flow)
     if len(guards) == 1 and flow_roles["http_header_enumeration"] == flow_roles["header_element_from_receiver"] == 1:
         value["meaning"] = "Java verified an HTTP-to-operand route for the request branch described below."
@@ -264,7 +396,7 @@ def operand_value_view(origin, facts, code, reference):
     return value
 
 
-def bundle(row, operands, traces, indexed, code, hashes, *, audit=None):
+def bundle(row, operands, traces, indexed, code, hashes, *, audit=None, collection_steps=None, build_sites=None):
     main_file = row["source"]["path"]
     file_ids = {main_file: "F0"}
     visible = defaultdict(set)
@@ -306,18 +438,24 @@ def bundle(row, operands, traces, indexed, code, hashes, *, audit=None):
         for origin, nodes in kept:
             if remaining_paths == 0:
                 break
-            steps, omitted, missing = compact_steps(nodes[1:-1], code)
+            steps, omitted, missing, context = compact_steps(nodes, code, collection_steps or {}, build_sites)
             signature = (origin, tuple((s["path"], s["line"]) for s in steps))
             if signature in seen:
                 continue
             seen.add(signature)
             site, = indexed[origin]
-            paths.append({
+            path = {
                 "source": reference(origin[0], origin[1], owner=site["owner"], method=site["method"],
                                     parameters=site["parameters"]),
                 "steps": [reference(**step) for step in steps],
                 "omitted_steps": omitted, "unlocated_nodes": missing,
-            })
+            }
+            if context:
+                name, start, end = context["path"], context["line"], context["end_line"]
+                visible[name].update(range(start, end + 1))
+                path["java_source_context"] = reference(name, start, end_line=end, owner=context["owner"],
+                                                       method=context["method"], role=context["role"])
+            paths.append(path)
             remaining_paths -= 1
             if len(paths) >= (1 if len(operands) > 1 else DISPLAY_PATHS):
                 break

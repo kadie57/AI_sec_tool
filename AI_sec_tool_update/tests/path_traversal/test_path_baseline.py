@@ -4,8 +4,13 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
-from analyzers.path_traversal.path_llm_experiment import BASELINE_PROFILE, PATH_SCHEMA, PROMPT, assess_response, plan, score
+import requests
+
+from analyzers.path_traversal.path_llm_experiment import (
+    BASELINE_PROFILE, MODEL, PATH_SCHEMA, PROMPT, assess_response, plan, retry_saved_reviews, score,
+)
 from analyzers.path_traversal.prepare_path_evidence import export_evidence, load_collection, scanner_api
 from common.ollama_review import read, run_requests, write
 
@@ -46,6 +51,46 @@ def fixture(root, source=SOURCE, issues=None):
 
 
 class PathBaselineTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "JDK 17 is needed")
+    def test_retry_copies_valid_results_before_retrying_and_stops_on_disconnect(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            collection, sources = fixture(root)
+            export_evidence(collection, sources, root / "evidence")
+            evidence = root / "evidence" / "path_evidence.jsonl"
+            reference = root / "labels.json"
+            write(reference, {"labels": {"Example": {"cwe": "22", "category": "pathtraver",
+                                                      "real_vulnerability": False}}})
+            config, items = plan(evidence)
+            results = root / "original" / "llm"
+            run_requests(items, results, 1, config, PROMPT, PATH_SCHEMA, assess_response, dry_run=True)
+            write(results / "manifest.json", {**read(results / "manifest.json"), "mode": "ollama",
+                                               "model_digest": "test-model"})
+            failed, saved = (results / f"case-{n:04d}.json" for n in (1, 2))
+            write(failed, {**read(failed), "error": "read timeout"})
+            valid = read(saved)
+            response = {"done": True, "done_reason": "stop", "prompt_eval_count": 30,
+                        "response": json.dumps({"verdict": "LIKELY_FP", "explanation": "Fixed file name.",
+                                                "citations": [{"file_id": "F0", "line": n} for n in (5, 6)]})}
+            valid["ollama_response"] = response
+            assess_response(valid, items["reported-2"][0])
+            write(saved, valid)
+            service = Mock()
+            service.get.return_value.json.return_value = {"models": [{"name": MODEL, "digest": "test-model"}]}
+            service.post.side_effect = requests.ConnectionError("fixture disconnected")
+            interrupted = root / "interrupted"
+            recovered = root / "recovered"
+            with patch("common.ollama_review.requests.Session", return_value=service):
+                with self.assertRaisesRegex(ConnectionError, "Đã lưu tiến độ"):
+                    retry_saved_reviews(evidence, results, interrupted, collection, reference, 1)
+                self.assertEqual(read(interrupted / "llm" / saved.name), valid)
+                service.post.side_effect = None
+                service.post.return_value.json.return_value = response
+                retry_saved_reviews(evidence, interrupted / "llm", recovered, collection, reference, 1)
+            self.assertEqual(service.post.call_count, 2)
+            self.assertEqual(read(failed)["error"], "read timeout")
+            self.assertEqual(read(recovered / "summary.json")["qwen"]["valid_responses"], 2)
+
     @staticmethod
     def local_path_uses(root, source, api):
         collection, sources = fixture(root, source, [{

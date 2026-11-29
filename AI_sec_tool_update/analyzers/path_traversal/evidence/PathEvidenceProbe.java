@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -83,17 +84,20 @@ public class PathEvidenceProbe {
         private final Types types;
         private final SourcePositions positions;
         private final Map<CompilationUnitTree, String> projectFiles;
+        private final PathFactoryDispatch dispatch;
         private final CharSequence source;
         private final Map<Tree, Site> calls = new IdentityHashMap<>();
         private final List<TreePath> methods = new ArrayList<>();
 
-        Sites(CompilationUnitTree unit, Trees trees, Types types, Map<CompilationUnitTree, String> projectFiles)
+        Sites(CompilationUnitTree unit, Trees trees, Types types, Map<CompilationUnitTree, String> projectFiles,
+              PathFactoryDispatch dispatch)
                 throws java.io.IOException {
             this.unit = unit;
             this.trees = trees;
             this.types = types;
             this.positions = trees.getSourcePositions();
             this.projectFiles = projectFiles;
+            this.dispatch = dispatch;
             this.source = projectFiles == null ? "" : unit.getSourceFile().getCharContent(true);
         }
 
@@ -158,11 +162,15 @@ public class PathEvidenceProbe {
 
         @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
             record(call, call.getArguments());
+            if (projectFiles != null && firstLine(call) > 0) {
+                var operation = PathLocalFlow.collectionOperation(trees, getCurrentPath());
+                if (operation != null) System.out.printf("COLLECTION\t%d\t%s%n", firstLine(call), operation.role);
+            }
             return super.visitMethodInvocation(call, unused);
         }
 
         void reportPathUses() {
-            for (var method : methods) new PathLocalFlow(trees, calls, this::firstLine, unit, projectFiles).analyze(method);
+            for (var method : methods) new PathLocalFlow(trees, calls, this::firstLine, unit, projectFiles, dispatch).analyze(method);
         }
     }
 
@@ -192,14 +200,29 @@ public class PathEvidenceProbe {
             long errors = diagnostics.getDiagnostics().stream().filter(d -> d.getKind() == Diagnostic.Kind.ERROR).count();
             System.out.printf("STATUS\t%d%n", errors);
             Map<CompilationUnitTree, String> projectFiles = valueFacts ? new IdentityHashMap<>() : null;
+            PathFactoryDispatch dispatch = null;
             if (valueFacts) {
                 for (var unit : parsed) projectFiles.put(unit, inputs.get(Path.of(unit.getSourceFile().toUri())));
+                var properties = new HashMap<String, PathFactoryDispatch.Property>();
+                if (args.length > 3) {
+                    for (var row : Files.readAllLines(Path.of(args[3]), StandardCharsets.UTF_8)) {
+                        var fields = row.split("\t", 4);
+                        var file = fields[0];
+                        var key = Path.of(file).getFileName() + ":" + fields[2];
+                        var property = new PathFactoryDispatch.Property(file, Long.parseLong(fields[1]), fields[3]);
+                        if (properties.putIfAbsent(key, property) != null) {
+                            throw new IllegalArgumentException("Ambiguous pinned factory property: " + key);
+                        }
+                    }
+                }
+                dispatch = new PathFactoryDispatch(Trees.instance(task), task.getTypes(), task.getElements(),
+                    projectFiles, properties);
             }
             for (var unit : parsed) {
                 if (projectSites) {
                     System.out.printf("FILE\t%s%n", inputs.get(Path.of(unit.getSourceFile().toUri())));
                 }
-                var sites = new Sites(unit, Trees.instance(task), task.getTypes(), projectFiles);
+                var sites = new Sites(unit, Trees.instance(task), task.getTypes(), projectFiles, dispatch);
                 sites.scan(unit, null);
                 if (!projectSites || valueFacts) sites.reportPathUses();
             }

@@ -8,8 +8,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from analyzers.path_traversal.evidence.path_cpg import operand_value_view, parse_query, project_sites
-from analyzers.path_traversal.path_llm_experiment import OPERAND_FIRST_LAYOUT, assess_response, plan
+from analyzers.path_traversal.evidence.path_cpg import (
+    compact_steps, locate_operands, operand_value_view, parse_query, project_sites,
+)
+from analyzers.path_traversal.path_llm_experiment import OPERAND_FIRST_LAYOUT, assess_response, helper_value_transfer, plan
 from analyzers.path_traversal.path_project_flow_experiment import export_project_flows, stage_helpers
 from analyzers.path_traversal.prepare_path_evidence import export_evidence
 from common.ollama_review import read, write
@@ -78,6 +80,330 @@ def export_fixture(root, *, value_case=False):
 
 
 class ProjectFlowTest(unittest.TestCase):
+    def test_helper_transfer_matches_the_source_call_and_return_on_one_candidate_path(self):
+        source = {"file_id": "F0", "line": 4}
+        caller = {"file_id": "F0", "line": 10}
+        returned = {"file_id": "F1", "line": 24}
+        destination = {"file_id": "F0", "line": 12}
+        value = {
+            "origin": "possible_external_input_in_expression", "verified_helper_dependency": "verified",
+            "steps": [dict(source, role="http_parameter_values"), dict(caller, role="actual_argument_1"),
+                      dict(caller, role="verified_helper_call"), dict(returned, role="helper_return")],
+        }
+        steps = [dict(returned, node_type="Return"), dict(caller, node_type="Call", route_role="helper_transfer")]
+        path = {"source": source, "steps": steps}
+        target = {"file_id": "F0", "api_line": 12, "java_operand_value": value}
+        operation = {"target": target, "paths": [path]}
+        transfer = helper_value_transfer(operation)
+        self.assertEqual(transfer["source"], source)
+        self.assertEqual(transfer["caller_uses_return"], caller)
+        self.assertEqual(transfer["helper_return"], returned)
+        self.assertEqual(transfer["file_operation"], destination)
+
+        for candidate in (dict(path, source=dict(source, line=5)),
+                          dict(path, steps=[dict(steps[0], line=25), steps[1]]),
+                          dict(path, steps=[steps[0], dict(steps[1], line=9)])):
+            with self.subTest(candidate=candidate):
+                self.assertIsNone(helper_value_transfer(dict(operation, paths=[candidate])))
+        for origin in ("unknown", "fixed_value"):
+            self.assertIsNone(helper_value_transfer(dict(operation, target=dict(
+                target, java_operand_value=dict(value, origin=origin),
+            ))))
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK 17 is needed")
+    def test_directory_check_requires_the_same_normalized_operand_on_the_reaching_branch(self):
+        example = """import java.nio.file.Files;
+import java.nio.file.Path;
+import javax.servlet.ServletRequest;
+class Example {
+    void inspect(ServletRequest request) throws Exception {
+        var base = Path.of("documents").toAbsolutePath().normalize();
+        var selected = base.resolve(request.getParameter("document")).normalize();
+        if (selected.startsWith(base)) {
+            Files.exists(selected); // guarded
+            Files.exists(selected.resolve("child")); // derived_after_check
+        }
+        Files.exists(selected); // after_join
+        if (!selected.startsWith(base)) { // early_exit_check
+            return;
+        }
+        var alias = selected;
+        Files.exists(alias); // after_early_exit
+        selected = base.resolve(request.getParameter("replacement")).normalize();
+        Files.exists(selected); // reassigned
+        if (selected.toString().startsWith(base.toString())) Files.exists(selected); // string_prefix
+        var raw = base.resolve(request.getParameter("raw"));
+        if (raw.startsWith(base)) Files.exists(raw); // not_normalized
+        var realBase = Path.of("documents").toRealPath();
+        var real = realBase.resolve(request.getParameter("real")).toRealPath();
+        if (real.startsWith(realBase)) Files.exists(real); // real_path
+        if (selected.startsWith(base)) Files.exists(alias); // other_operand
+    }
+}
+"""
+        sources = {"Example.java": example, "javax/servlet/ServletRequest.java": REQUEST}
+        with TemporaryDirectory() as directory:
+            project, graph = Path(directory) / "project", Path(directory) / "graph"
+            graph.mkdir()
+            for name, content in sources.items():
+                target = project / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            files = {name: {"masked_source": content} for name, content in sources.items()}
+            errors, indexed = project_sites(files, project, graph, (), value_facts=True)
+        self.assertEqual(errors, 0)
+        lines = example.splitlines()
+        markers = {line.rsplit("// ", 1)[1]: n for n, line in enumerate(lines, 1) if "// " in line}
+        code = {"Example.java": lines}
+
+        def directory_check(marker):
+            site, = indexed["Example.java", markers[marker], "exists"]
+            origin, facts = site["value_by_operand"][1]
+            value = operand_value_view(origin, facts, code, lambda file, line: {"file_id": "F0", "line": line})
+            return value.get("directory_check")
+
+        self.assertEqual(directory_check("guarded")["status"], "checked_lexical_path_prefix")
+        self.assertEqual(directory_check("real_path")["status"], "checked_real_path_prefix")
+        self.assertIn({"file_id": "F0", "line": markers["early_exit_check"], "role": "path_boundary_lexical_check"},
+                      directory_check("after_early_exit")["references"])
+        for marker in ("derived_after_check", "after_join", "reassigned", "string_prefix", "not_normalized"):
+            with self.subTest(marker=marker):
+                self.assertIsNone(directory_check(marker))
+        checked = directory_check("other_operand")
+        self.assertEqual(checked, directory_check("after_early_exit"))
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK 17 is needed")
+    def test_request_parameter_array_reaches_only_the_verified_path_component(self):
+        example = """import java.io.File;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
+import javax.servlet.ServletRequest;
+class Example {
+    static String shifted(String input) {
+        String selected = "default.txt";
+        if (input != null) {
+            List<String> items = new ArrayList<>();
+            items.add("first.txt");
+            items.add(input);
+            items.add("last.txt");
+            items.remove(0);
+            selected = items.get(0);
+        }
+        return selected;
+    }
+    void inspect(ServletRequest request) throws Exception {
+        var parameters = request.getParameterMap();
+        String choice = "default.txt";
+        if (!parameters.isEmpty()) {
+            String[] values = parameters.get("document");
+            if (values != null) choice = values[0];
+        }
+        String result = shifted(choice);
+        var uri = new URI("file", null, "/docs/" + result, null, null);
+        new File(uri).exists(); // map_to_path
+        var query = new URI("file", null, "/docs/static.txt", choice, null);
+        new File(query).exists(); // query_only
+        result = "replaced.txt";
+        new File(result).exists(); // overwritten
+
+        String[] direct = request.getParameterValues("other");
+        if (direct != null && direct.length > 0) {
+            new File(direct[0]).exists(); // array_to_path
+        }
+    }
+    void mutated(ServletRequest request) {
+        String[] values = request.getParameterValues("modified");
+        var alias = values;
+        alias[0] = "replaced.txt";
+        new File(values[0]).exists(); // mutated_alias
+    }
+    void platformPath(boolean prefix, char unknown, String input) throws Exception {
+        String base = System.getProperty("user.dir").replace('\\\\', File.separatorChar);
+        String path = (prefix ? "/" : "//") + base + "/report.txt";
+        new File(new URI("file", null, path, null, null)).exists(); // platform_uri
+        new File(new URI("file", null, input, null, null)).exists(); // unknown_uri_path
+        new File(new URI("file", null, null, null, null)).exists(); // null_uri_path
+        new File(path.replace('/', unknown)).exists(); // unmodeled_replacement
+    }
+}
+"""
+        servlet = """package javax.servlet;
+public interface ServletRequest {
+    java.util.Map<String, String[]> getParameterMap();
+    String[] getParameterValues(String key);
+}
+"""
+        sources = {"Example.java": example, "javax/servlet/ServletRequest.java": servlet}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, graph = root / "project", root / "graph"
+            graph.mkdir()
+            for name, content in sources.items():
+                path = project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            files = {name: {"masked_source": content} for name, content in sources.items()}
+            errors, indexed = project_sites(files, project, graph, (), value_facts=True)
+        self.assertEqual(errors, 0)
+        markers = {line.rsplit("// ", 1)[1]: n for n, line in enumerate(example.splitlines(), 1) if "// " in line}
+
+        def evidence(marker):
+            site, = indexed["Example.java", markers[marker], "exists"]
+            origin, facts = site.get("value_by_operand", {}).get(0, ("unknown", []))
+            return origin, {fact[-1] for fact in facts}
+
+        origin, roles = evidence("map_to_path")
+        self.assertEqual(origin, "possible_external_input_in_expression")
+        self.assertTrue({"http_parameter_map", "http_parameter_map_lookup", "http_parameter_array_element",
+                         "list_remove_index", "list_get_by_index", "helper_return",
+                         "http_parameter_uri_path_argument", "external_uri_path_component"} <= roles)
+        self.assertEqual(evidence("array_to_path")[0], "possible_external_input_in_expression")
+        self.assertIn("http_parameter_values", evidence("array_to_path")[1])
+        self.assertEqual(evidence("query_only")[0], "unknown")
+        self.assertEqual(evidence("overwritten")[0], "fixed_value")
+        self.assertEqual(evidence("mutated_alias")[0], "unknown")
+        origin, roles = evidence("platform_uri")
+        self.assertEqual(origin, "configuration_value")
+        self.assertTrue({"platform_path_separator", "string_platform_char_replacement"} <= roles)
+        for marker in ("unknown_uri_path", "null_uri_path", "unmodeled_replacement"):
+            with self.subTest(marker=marker):
+                self.assertEqual(evidence(marker)[0], "unknown")
+
+    def test_nested_constructor_identity_can_be_verified_with_an_unknown_value(self):
+        outer = {"role": "file_write", "owner": "java.io.FileOutputStream", "method": "<init>", "line": 4}
+        site = {**outer, "parameters": ["java.io.File"], "argument_lines": [4]}
+        inner = {**site, "role": "path_construction", "owner": "java.io.File",
+                 "parameters": ["java.lang.String"]}
+        row = {"source": {"path": "Example.java"}, "java_evidence": {
+            "same_method_path_use": {"uses": [{"operation": outer, "path_input": "argument_1"}]},
+            "sites_in_anchor_methods": [site, inner],
+        }}
+        key = ("Example.java", 4, "<init>")
+        indexed = {key: [{**site, "constructor_code": "outer"}, {**inner, "constructor_code": "inner"}]}
+        (endpoint, target, proof), = locate_operands(row, indexed, value_facts=True)
+        self.assertEqual(endpoint, (*key, 1, "outer"))
+        self.assertEqual(target["owner"], outer["owner"])
+        self.assertIsNone(proof)
+        self.assertEqual(locate_operands(row, {key: [site, inner]}, value_facts=True), [])
+        self.assertEqual(locate_operands(row, {key: [*indexed[key], indexed[key][0]]}, value_facts=True), [])
+
+    def test_compact_path_keeps_value_change_helper_and_path_construction(self):
+        code = {"Example.java": [f"statement {line}" for line in range(1, 31)]}
+        nodes = [(0, "Example.java", line, method, kind) for line, method, kind in (
+            (1, "inspect", "Call"), (1, "inspect", "Identifier"), (2, "inspect", "Call"),
+            (3, "inspect", "Identifier"), (5, "select", "MethodParameterIn"), (6, "select", "Identifier"),
+            (7, "select", "Identifier"), (9, "select", "Identifier"), (10, "select", "Identifier"),
+            (10, "select", "Call"), (11, "select", "Return"), (5, "select", "MethodReturn"),
+            (3, "inspect", "Call"), (14, "inspect", "Call"), (21, "inspect", "Identifier"),
+            (22, "inspect", "Identifier"), (22, "inspect", "Block"),
+        )]
+        typed = {("Example.java", line): {role} for line, role in (
+            (8, "list_append"), (9, "list_remove_index"), (10, "list_get_by_index"),
+        )}
+        build_sites = {"Example.java": [
+            {"role": "path_construction", "owner": "java.net.URI", "method": "<init>", "line": 13, "end_line": 17},
+            {"role": "path_construction", "owner": "java.io.File", "method": "<init>", "line": 21, "end_line": 21},
+        ]}
+        steps, omitted, missing, context = compact_steps(nodes, code, typed, build_sites)
+        self.assertEqual([step["line"] for step in steps], [2, 9, 10, 11, 3, 14])
+        self.assertEqual([step["java_collection_operation_at_line"] for step in steps
+                          if "java_collection_operation_at_line" in step], ["list_remove_index", "list_get_by_index"])
+        self.assertEqual(steps[2]["node_type"], "Call")
+        self.assertEqual(steps[4]["route_role"], "helper_transfer")
+        self.assertEqual(steps[5]["route_role"], "path_construction_context")
+        self.assertEqual((context["line"], context["end_line"], context["owner"]), (13, 17, "java.net.URI"))
+        self.assertNotIn(17, [step["line"] for step in steps])
+        self.assertEqual((omitted, missing), (6, 0))
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK 17 is needed")
+    def test_factory_dispatch_checks_configured_class_fallback_and_actual_argument(self):
+        example = """package demo;
+import java.io.File;
+import java.io.InputStream;
+import java.util.Properties;
+import javax.servlet.ServletRequest;
+interface Resolver { String name(String value); }
+class Fallback implements Resolver {
+    public String name(String value) { return value; }
+}
+class Selector {
+    static Resolver build() {
+        Properties settings = new Properties();
+        try (InputStream source = Selector.class.getClassLoader().getResourceAsStream("choice.properties")) {
+            if (source == null) return new Fallback();
+            settings.load(source);
+            String className = "demo." + settings.getProperty("resolver");
+            Class<?> selected = Class.forName(className);
+            return (Resolver) selected.getConstructor().newInstance();
+        } catch (Exception failure) {
+            return new Fallback();
+        }
+    }
+    static Resolver unresolved() {
+        return null;
+    }
+}
+class Reader {
+    String preset(String ignored) { return "readme.txt"; }
+}
+class Example {
+    static String unrelatedOperations(String input) {
+        StringBuilder discarded = new StringBuilder(input);
+        discarded.append("unused");
+        discarded.replace(discarded.length() - "used".length(), discarded.length(), "other");
+        Resolver chosen = Selector.build();
+        return chosen.name("fixed.txt");
+    }
+    void inspect(ServletRequest request) {
+        String received = request.getParameter("name");
+        Resolver chosen = Selector.build();
+        Resolver unknown = Selector.unresolved();
+        Reader presets = new Reader();
+        new File(unrelatedOperations(received)).exists(); // fixed
+        new File(chosen.name(received)).exists(); // request
+        new File(chosen.name(presets.preset(received))).exists(); // wrapper
+        new File(unknown.name("fixed.txt")).exists(); // unknown
+    }
+}
+"""
+        normal = """package demo;
+public class Normal implements Resolver {
+    public String name(String value) { return new StringBuilder(value).toString(); }
+}
+"""
+        sources = {"demo/Example.java": example, "demo/Normal.java": normal,
+                   "javax/servlet/ServletRequest.java": REQUEST}
+        property_path = "src/main/resources/choice.properties"
+        properties = {property_path: {"masked_source": "resolver=Normal\n"}}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, graph, no_config = root / "project", root / "graph", root / "no-config"
+            graph.mkdir()
+            no_config.mkdir()
+            for name, source in sources.items():
+                target = project / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(source, encoding="utf-8")
+            files = {name: {"masked_source": source} for name, source in sources.items()}
+            errors, indexed = project_sites(files, project, graph, (), value_facts=True, properties=properties)
+            _, unresolved = project_sites(files, project, no_config, (), value_facts=True)
+        self.assertEqual(errors, 0)
+        markers = {line.rsplit("// ", 1)[1]: n for n, line in enumerate(example.splitlines(), 1) if "// " in line}
+
+        def proof(sites, marker):
+            site, = sites["demo/Example.java", markers[marker], "exists"]
+            return site.get("value_by_operand", {}).get(0, ("unknown", []))
+
+        origin, facts = proof(indexed, "fixed")
+        self.assertEqual(origin, "fixed_value")
+        self.assertIn((property_path, 1, 1, "factory_resource_target"), facts)
+        self.assertEqual(sum(role == "dispatch_target_method" for _, _, _, role in facts), 2)
+        self.assertEqual(proof(indexed, "request")[0], "external_input_in_expression")
+        self.assertEqual(proof(indexed, "wrapper")[0], "fixed_value")
+        self.assertEqual(proof(indexed, "unknown")[0], "unknown")
+        self.assertEqual(proof(unresolved, "fixed")[0], "unknown")
+
     @unittest.skipUnless(shutil.which("git"), "Git is needed")
     def test_uses_helpers_at_collection_commit_and_excludes_other_samples(self):
         sample = "src/main/java/testcode/Example.java"

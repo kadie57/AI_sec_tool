@@ -5,9 +5,12 @@ import json
 from pathlib import Path
 import re
 
-from common.ollama_review import VERDICTS, digest
+from analyzers.path_traversal.evidence.path_citation_audit import check_citations
+from common.ollama_review import VERDICTS, decode_response, digest
 
-CATEGORIES = {"CWE-89": "SQL Injection", "CWE-22": "Path Traversal"}
+CATEGORIES = {"CWE-89": "SQL Injection", "CWE-22": "Path Traversal", "CWE-78": "Command Injection"}
+COMMAND_STAGES = ("baseline", "iris-contextual")
+CITATION_VERSION = "path-citation-selection-v2"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 NUMBERED_LINE = re.compile(r"(F\d+):([1-9]\d*)(?: (.*))?")
 OUTCOMES = {"TP": "Cảnh báo đúng, Qwen giữ", "TN": "Cảnh báo nhầm, Qwen loại",
@@ -35,13 +38,22 @@ def read_object(path):
 
 
 def run_info(root, name):
-    if not RUN_NAME.fullmatch(name):
+    parts = name.split("/")
+    if (not all(RUN_NAME.fullmatch(part) for part in parts) or len(parts) > 2
+            or (len(parts) == 2 and parts[1] not in COMMAND_STAGES)):
         return None
-    directory = root / name
-    if directory.is_symlink() or not directory.is_dir():
+    directory = root.joinpath(*parts)
+    if (root / parts[0]).is_symlink() or directory.is_symlink() or not directory.is_dir():
         return None
     manifest_path = artifact(directory, "llm", "manifest.json")
     manifest = read_object(manifest_path)
+    citation_review = False
+    if manifest_path is None and len(parts) == 1:
+        candidate = artifact(directory, "manifest.json")
+        data = read_object(candidate)
+        if data.get("version") == CITATION_VERSION:
+            manifest_path, manifest = candidate, data
+            citation_review = True
     cases = manifest.get("cases")
     if manifest.get("mode") != "ollama" or not isinstance(cases, list) or not cases:
         return None
@@ -61,26 +73,33 @@ def run_info(root, name):
     if len(categories) != 1:
         return None
     cwe = categories.pop()
+    if (citation_review and cwe != "CWE-22") or (len(parts) == 2 and cwe != "CWE-78"):
+        return None
+    case_directory = manifest_path.parent
     return {
         "name": name, "directory": directory, "cwe": cwe, "category": CATEGORIES[cwe],
+        "case_directory": case_directory, "citation_review": citation_review,
         "updated": manifest_path.stat().st_mtime, "manifest": manifest,
         "total": len(cases),
-        "saved": sum(path is not None for _, _, path in case_files(directory, cases)),
+        "saved": sum(path is not None for _, _, path in case_files(case_directory, cases)),
     }
 
 
 def list_runs(root):
     if not root.is_dir():
         return []
+    names = (name for path in root.iterdir() for name in (
+        path.name, *(f"{path.name}/{stage}" for stage in COMMAND_STAGES),
+    ))
     return sorted(
-        (run for path in root.iterdir() if (run := run_info(root, path.name))),
+        (run for name in names if (run := run_info(root, name))),
         key=lambda run: (run["updated"], run["name"]), reverse=True,
     )
 
 
-def case_files(directory, items, folder="llm"):
+def case_files(directory, items):
     for number, item in enumerate(items, 1):
-        yield number, item, artifact(directory, folder, f"case-{number:04d}.json")
+        yield number, item, artifact(directory, f"case-{number:04d}.json")
 
 
 def matching_request(result, item):
@@ -92,9 +111,43 @@ def matching_request(result, item):
     )
 
 
+def citation_source_name(root, run):
+    value = run["manifest"].get("source_review")
+    evidence_hash = run["manifest"].get("evidence_sha256")
+    if not isinstance(value, str) or not isinstance(evidence_hash, str) or not evidence_hash:
+        return None
+    source = Path(value)
+    if source.name == "llm" and (original := run_info(root, source.parent.name)):
+        manifest = original["manifest"]
+        if (original["cwe"] == run["cwe"] and not original["citation_review"]
+                and manifest.get("evidence_sha256") == evidence_hash):
+            return original["name"]
+    return None
+
+
+def citation_progress(run):
+    states = Counter()
+    for _, item, path in case_files(run["case_directory"], run["manifest"]["cases"]):
+        if path is None:
+            states["pending"] += 1
+            continue
+        result = read_object(path)
+        selection = result.get("citation_selection")
+        if (not matching_request(result, item) or result.get("error") or not isinstance(selection, dict)
+                or type(selection.get("cited_roles")) is not int or type(selection.get("required_roles")) is not int
+                or not 0 <= selection["cited_roles"] <= selection["required_roles"] or not selection["required_roles"]):
+            states["error"] += 1
+        elif selection["cited_roles"] == selection["required_roles"]:
+            states["complete"] += 1
+        else:
+            states["incomplete"] += 1
+    return states
+
+
 def reference_rows(directory, summary):
     report = read_object(artifact(directory, "cases.json"))
     rows = [*(summary.get("cases") or []), *(summary.get("changed_cases") or []),
+            *((summary.get("qwen") or {}).get("cases") or []),
             *(report.get("warnings") or [])]
     return {row["issue_id"]: row for row in rows
             if isinstance(row, dict) and isinstance(row.get("issue_id"), str)
@@ -106,7 +159,7 @@ def load_cases(run):
     summary = read_object(artifact(directory, "summary.json"))
     references = reference_rows(directory, summary)
     cases = []
-    for number, item, path in case_files(directory, run["manifest"]["cases"]):
+    for number, item, path in case_files(run["case_directory"], run["manifest"]["cases"]):
         result = read_object(path)
         valid_request = matching_request(result, item)
         assessment = {}
@@ -169,6 +222,18 @@ def prompt_for(run, case):
     except (KeyError, TypeError, ValueError):
         return {}
     return prompt if isinstance(prompt, dict) else {}
+
+
+def citation_audit_for(case, prompt):
+    if not case or case["alert"]["cwe"] != "CWE-22" or not prompt:
+        return None
+    try:
+        response = decode_response(case["result"])
+        if response["verdict"] != case["status"]:
+            return None
+        return check_citations(prompt, response)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def sql_excerpts(value):
@@ -274,4 +339,7 @@ def evidence_view(prompt):
     for anchor in java.get("anchors", []):
         facts.append({"title": ".".join(filter(None, (anchor.get("owner"), anchor.get("method")))),
                       "refs": [{"file_id": "F0", **anchor}]})
+    if starts := java.get("start_candidates_same_receiver"):
+        facts.append({"title": "Lời gọi ProcessBuilder.start() ứng viên trên cùng biến",
+                      "refs": [{"file_id": "F0", **site} for site in starts]})
     return groups, facts

@@ -111,7 +111,7 @@
         <div><dt>Vị trí cảnh báo</dt><dd>Dòng {{ case.alert.start_line }}{% if case.alert.end_line != case.alert.start_line %}–{{ case.alert.end_line }}{% endif %} {{ location({"file_id": "F0", "line": case.alert.start_line}) }}</dd></div>
       </dl>
       <nav class="section-nav" aria-label="Nội dung cảnh báo">
-        <a href="#flow">Luồng Joern</a>
+        {% if run.cwe != 'CWE-78' %}<a href="#flow">Luồng Joern</a>{% endif %}
         <a href="#java">Bằng chứng Java</a>
         <a href="#qwen">Nhận định Qwen</a>
         <a href="#human-review">Thẩm định</a>
@@ -119,6 +119,7 @@
       </nav>
     </section>
 
+    {% if run.cwe != 'CWE-78' %}
     <section id="flow" class="panel padded">
       <h2>Đường đi ứng viên của Joern</h2>
       {% for group in groups %}
@@ -152,6 +153,7 @@
       {% endfor %}
     </section>
 
+    {% endif %}
     <section id="java" class="panel padded">
       <h2>Bằng chứng Java</h2>
       {% for fact in facts %}
@@ -175,10 +177,37 @@
       <div class="section-heading"><h2>Nhận định Qwen</h2>{{ verdict(case.status) }}</div>
       {% if case.assessment %}
         <p class="explanation">{{ case.assessment.explanation }}</p>
-        {% if case.assessment.citations %}
+        {% set citations = citation_audit.model_citations if citation_audit else case.assessment.citations %}
+        {% if citations %}
           <ul class="reference-list" aria-label="Dẫn chứng của Qwen">
-            {% for ref in case.assessment.citations %}<li>{{ location(ref) }}</li>{% endfor %}
+            {% for ref in citations %}<li>{{ location(ref) }}</li>{% endfor %}
           </ul>
+        {% endif %}
+        {% if citation_audit %}
+          <details class="payload" open>
+            <summary>Kiểm tra dẫn chứng · {{
+              {"CITED": "Đủ dòng quyết định", "MISSING_DECISIVE_CITATIONS": "Thiếu dòng quyết định",
+               "EVIDENCE_GAP": "Thiếu bằng chứng để đối chiếu",
+               "EVIDENCE_CONFLICT": "Nhãn mâu thuẫn với bằng chứng Java"}[citation_audit.status]
+            }}</summary>
+            {% if citation_audit.reason %}<p class="citation-operand">{{ citation_audit.reason }}</p>{% endif %}
+            {% for operand in citation_audit.operands %}
+              <div class="citation-operand">
+                <p>Thao tác {{ operand.api.owner }}.{{ operand.api.method }} {{ location(operand.api) }}</p>
+                {% if operand.basis == "joern_candidate" %}<p class="muted">Dòng thuộc cùng một đường đi ứng viên Joern.</p>{% endif %}
+                {% if operand.reason %}<p class="muted">{{ operand.reason }}</p>{% endif %}
+                <ul class="citation-checks" aria-label="Dòng bằng chứng theo vai trò">
+                  {% for check in operand.checks %}
+                    <li>
+                      <strong>{{ citation_roles[check.role] }}</strong>
+                      {% for ref in check.expected %}{{ location(ref) }}{% endfor %}
+                      <span class="{{ 'citation-cited' if check.cited else 'citation-missing' }}">{{ "Qwen đã dẫn" if check.cited else "Qwen chưa dẫn" }}</span>
+                    </li>
+                  {% endfor %}
+                </ul>
+              </div>
+            {% endfor %}
+          </details>
         {% endif %}
       {% elif case.status == "pending" %}
         <p class="muted">Chưa lưu phản hồi cho cảnh báo này.</p>

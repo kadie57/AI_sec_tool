@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 from flask import Flask, Response, abort, flash, redirect, render_template, request, session, url_for
 
+from analyzers.path_traversal.evidence.path_citation_audit import ROLE_LABELS
+
 from . import human_reviews as review
 from . import run_data as data
 
@@ -53,11 +55,16 @@ def create_app(runs_root=None, reviews_db=None):
                                complete=sum(run["saved"] == run["total"] for run in runs),
                                incomplete=sum(run["saved"] < run["total"] for run in runs))
 
-    @app.route("/runs/<name>", methods=["GET", "POST"])
+    @app.route("/runs/<path:name>", methods=["GET", "POST"])
     def run_detail(name):
         run = data.run_info(root, name)
         if run is None:
             abort(404)
+        if run["citation_review"]:
+            if request.method not in {"GET", "HEAD"}:
+                abort(405)
+            return render_template("citation_progress.html", run=run, counts=data.citation_progress(run),
+                                   original=data.citation_source_name(root, run))
         cases, summary = data.load_cases(run)
         status = request.args.get("status", "")
         status = status if status in states else ""
@@ -102,7 +109,7 @@ def create_app(runs_root=None, reviews_db=None):
             "citations": review.citation_text(latest.get("citations", [])),
         }
         comparable = [other for other in data.list_runs(root)
-                      if other["name"] != name and other["cwe"] == run["cwe"]
+                      if not other["citation_review"] and other["name"] != name and other["cwe"] == run["cwe"]
                       and data.warning_scope(other) == data.warning_scope(run)]
         comparison = next((other for other in comparable if other["name"] == request.args.get("compare")), None)
         comparison_totals, previous = None, None
@@ -118,21 +125,22 @@ def create_app(runs_root=None, reviews_db=None):
             groups=groups, facts=facts, visible_lines=visible_lines,
             comparable=comparable, comparison=comparison, comparison_totals=comparison_totals,
             previous=previous, prompt=prompt, sonar=summary.get("sonarqube") or {},
+            citation_audit=data.citation_audit_for(case, prompt), citation_roles=ROLE_LABELS,
             history=history, case_history=case_history, latest_review=latest, decisions=review.DECISIONS,
             review_form=review_form, review_error=review_error, review_revision=revision,
             reason_limit=review.REASON_LIMIT, citation_limit=review.CITATION_LIMIT,
         ), response_status
 
-    @app.get("/runs/<name>/export.csv")
+    @app.get("/runs/<path:name>/export.csv")
     def export_csv(name):
         run = data.run_info(root, name)
-        if run is None:
+        if run is None or run["citation_review"]:
             abort(404)
         cases, _ = data.load_cases(run)
         history = review.history_for_run(database, run, cases)
         return Response(
             review.csv_for_run(run, cases, history), content_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="review_{name}.csv"',
+            headers={"Content-Disposition": f'attachment; filename="review_{name.replace("/", "_")}.csv"',
                      "Cache-Control": "no-store"},
         )
 

@@ -146,6 +146,7 @@ td:first-child { overflow-wrap: anywhere; }
 .category, .verdict { display: inline-block; padding: .13rem .55rem; border-radius: .36rem; font-size: .875rem; font-weight: 650; white-space: nowrap; }
 .cwe-CWE-89 { background: #e9effb; color: #19448c; }
 .cwe-CWE-22 { background: #ecebfc; color: #513592; }
+.cwe-CWE-78 { background: #f8eddf; color: #794410; }
 .table-progress { display: grid; gap: .35rem; min-width: 6rem; max-width: 11rem; }
 .table-progress strong { font-size: .875rem; font-variant-numeric: tabular-nums; }
 .date { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; font-size: .875rem; }
@@ -271,6 +272,11 @@ summary:hover { color: var(--teal); }
 .warning-line { background: #69511d; color: #fff; }
 .code-row:target { background: #185e57; color: #fff; outline: 2px solid #91f2d9; outline-offset: -2px; }
 .payload pre { padding: .8rem; }
+.citation-operand { padding: .15rem .75rem .75rem; overflow-wrap: anywhere; }
+.citation-checks { display: grid; gap: .4rem; margin: .5rem 0 0; padding: 0; list-style: none; }
+.citation-checks li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .55rem; font-size: .875rem; }
+.citation-cited { color: var(--teal); }
+.citation-missing { color: #9c2637; }
 
 @media (max-width: 60rem) {
   .review-grid { grid-template-columns: minmax(12.5rem, 15rem) minmax(0, 1fr); }

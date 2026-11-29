@@ -12,7 +12,7 @@ from common.run_io import save_json
 from common.source_text import mask_java
 
 from .evidence import path_cpg
-from .prepare_path_evidence import LOCAL_FLOW, PROBE, VERSION, load_collection
+from .prepare_path_evidence import FACTORY_DISPATCH, LOCAL_FLOW, PROBE, VERSION, load_collection
 
 
 PROJECT_VERSION = "path-evidence-project-v1"
@@ -78,6 +78,34 @@ def load_baseline(evidence, collection, source_root):
     return scan, baseline, rows, sha256(raw).hexdigest()
 
 
+def factory_properties(repo, commit, files):
+    names = {name for file in files.values() for name in re.findall(
+        r'getResourceAsStream\s*\(\s*"([A-Za-z0-9_.-]+\.properties)"\s*\)', file["masked_source"])}
+    properties = {}
+    for name in sorted(names):
+        path = f"src/main/resources/{name}"
+        result = subprocess.run(["git", "-C", str(repo), "show", f"{commit}:{path}"],
+                                capture_output=True, timeout=60)
+        if result.returncode or len(result.stdout) > 4096:
+            continue
+        raw = result.stdout
+        if any(byte not in (9, 10, 13) and not 32 <= byte <= 126 for byte in raw):
+            continue
+        source = raw.decode("ascii")  # The accepted subset has the same values in ISO-8859-1.
+        values = set()
+        for line in source.splitlines():
+            if not line.strip() or line.lstrip().startswith(("#", "!")):
+                continue
+            match = path_cpg.PROPERTY_LINE.fullmatch(line)
+            if not match or match[1] in values:
+                break
+            values.add(match[1])
+        else:
+            if values:
+                properties[path] = {"sha256": sha256(raw).hexdigest(), "masked_source": source}
+    return properties
+
+
 def export_project_flows(evidence, collection, source_root, output, image, benchmark_root=None, classpath=(),
                          *, value_facts=False):
     evidence, collection, source_root, output = (p.resolve() for p in (evidence, collection, source_root, output))
@@ -104,7 +132,7 @@ def export_project_flows(evidence, collection, source_root, output, image, bench
         "classpath": baseline["classpath"],
         "tool_hashes": {file.name: sha256(file.read_bytes()).hexdigest() for file in (
             Path(__file__), Path(path_cpg.__file__), Path(path_cpg.__file__).with_name("path_slice.sc"),
-            PROBE, LOCAL_FLOW,
+            PROBE, LOCAL_FLOW, FACTORY_DISPATCH,
         )},
         "scope": "Collected Java files plus pinned benchmark support sources when supplied. Static HTTP-to-file-operand candidates.",
     }
@@ -114,20 +142,27 @@ def export_project_flows(evidence, collection, source_root, output, image, bench
         helpers = stage_helpers(benchmark_root, commit, files, project) if benchmark_root else {}
         files.update(helpers)
         metadata["helper_hashes"] = {name: item["sha256"] for name, item in helpers.items()}
+        properties = factory_properties(benchmark_root, commit, files) if benchmark_root and value_facts else {}
+        if properties:
+            metadata["factory_property_hashes"] = {name: item["sha256"] for name, item in properties.items()}
         jars = stage_classpath(baseline["classpath"], classpath, graph)
-        errors, indexed = path_cpg.project_sites(files, project, graph, jars, value_facts=value_facts)
+        collection_steps = {}
+        errors, indexed = path_cpg.project_sites(files, project, graph, jars, value_facts=value_facts,
+                                                 properties=properties, collection_steps=collection_steps)
+        build_sites = path_cpg.path_build_sites(indexed)
         sources = [key for key, sites in indexed.items() if len(sites) == 1 and sites[0]["role"] == "external_input_api"]
         operands = [path_cpg.locate_operands(row, indexed, value_facts=value_facts) for row in rows]
         targets = list(dict.fromkeys(item[0] for linked in operands for item in linked))
         path_cpg.write_query(graph, jars, sources, targets)
         stdout = run_joern_script(project, graph, image, container_workdir="/tmp")
         traces, matched = path_cpg.parse_query(stdout, sources, targets)
-        code = {name: file["masked_source"].splitlines() for name, file in files.items()}
-        hashes = {name: file["sha256"] for name, file in files.items()}
+        code = {name: file["masked_source"].splitlines() for name, file in (files | properties).items()}
+        hashes = {name: file["sha256"] for name, file in (files | properties).items()}
         audit = []
         with (output / "path_evidence.jsonl").open("x", encoding="utf-8") as stream:
             for row, linked in zip(rows, operands, strict=True):
-                row["project_flow"] = path_cpg.bundle(row, linked, traces, indexed, code, hashes, audit=audit)
+                row["project_flow"] = path_cpg.bundle(row, linked, traces, indexed, code, hashes, audit=audit,
+                                                      collection_steps=collection_steps, build_sites=build_sites)
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         if value_facts:
             save_json(graph / "pruned-candidates.json", audit)

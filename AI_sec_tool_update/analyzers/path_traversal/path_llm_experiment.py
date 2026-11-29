@@ -9,9 +9,15 @@ from pathlib import Path
 import requests
 
 from common.ollama_review import (
-    MODEL, OPTIONS, SCHEMA, decode_response, digest, read, read_results, run_requests, serial, validate,
+    MODEL, OPTIONS, SCHEMA, decode_response, digest, read, read_results, run_requests, serial, validate, write,
 )
 
+from .evidence.path_citation_audit import (
+    EXTERNAL_ORIGINS, INPUT_ROLES, VERSION as CITATION_AUDIT_VERSION,
+    check_citations, citation_candidates, flow_citation_candidates, location, reference,
+)
+from .evidence.path_citation_selection import run_citation_selection
+from .evidence.path_java_explanations import verified_java_explanations
 from .path_project_flow_experiment import PROJECT_VERSIONS, VALUE_PROJECT_VERSION
 from .prepare_path_evidence import RULES, SUPPORTED_VERSIONS, VERSION
 
@@ -64,7 +70,10 @@ GROUNDED_PROFILE = "grounded"
 PROMPT_PROFILES = {BASELINE_PROFILE: PROMPT, GROUNDED_PROFILE: GROUNDED_PROMPT}
 BASELINE_LAYOUT = "baseline"
 OPERAND_FIRST_LAYOUT = "operand-first"
-EVIDENCE_LAYOUTS = (BASELINE_LAYOUT, OPERAND_FIRST_LAYOUT)
+CITATION_LAYOUT = "operand-first-citations"
+DIRECTORY_LAYOUT = "operand-first-directory-citations"
+HELPER_TRANSFER_LAYOUT = "operand-first-helper-transfer"
+EVIDENCE_LAYOUTS = (BASELINE_LAYOUT, OPERAND_FIRST_LAYOUT, CITATION_LAYOUT, DIRECTORY_LAYOUT, HELPER_TRANSFER_LAYOUT)
 VERIFIED_OPERAND_ORIGINS = {
     "fixed_value": "các biểu thức cố định",
     "configuration_value": "các biểu thức cố định và cấu hình JVM",
@@ -96,7 +105,41 @@ def include_project_evidence(payload, project):
     return helpers
 
 
-def verified_file_operands(row):
+def helper_value_transfer(operation):
+    """Show a candidate route whose source, helper return and call agree with Java facts."""
+    target = operation["target"]
+    value = target.get("java_operand_value") or {}
+    if value.get("origin") not in EXTERNAL_ORIGINS or not value.get("verified_helper_dependency"):
+        return None
+
+    steps = value["steps"]
+    input_steps = value.get("request_input_branch", {}).get("input_steps", [])
+    sources = {location(step) for step in (*steps, *input_steps) if step["role"] in INPUT_ROLES}
+    returns = {location(step) for step in steps if step["role"] == "helper_return"}
+    calls = {location(step) for step in steps if step["role"] == "verified_helper_call"}
+    arguments = {location(step) for step in steps if step["role"].startswith("actual_argument_")}
+    calls &= arguments
+
+    matched = set()
+    for path in operation["paths"]:
+        source = location(path["source"])
+        if source not in sources:
+            continue
+        for returned, call in zip(path["steps"], path["steps"][1:]):
+            if (returned["node_type"] == "Return" and location(returned) in returns
+                    and call.get("route_role") == "helper_transfer" and location(call) in calls):
+                matched.add((source, location(returned), location(call)))
+    if len(matched) != 1:
+        return None
+    source, returned, call = matched.pop()
+    return {
+        "source": reference(source), "helper_return": reference(returned), "caller_uses_return": reference(call),
+        "file_operation": {"file_id": target["file_id"], "line": target["api_line"]},
+        "scope": "Nguồn, dòng trả giá trị và lời gọi trên cùng đường ứng viên Joern khớp bằng chứng Java.",
+    }
+
+
+def verified_file_operands(row, *, include_helper_transfer=False):
     """Surface archived Java facts with the exact API and path operand they describe."""
     source = row["source"]
     lines = source["lines"]
@@ -104,7 +147,10 @@ def verified_file_operands(row):
         target = operation["target"]
         value = target.get("java_operand_value") or {}
         origin = value.get("origin")
-        if origin not in VERIFIED_OPERAND_ORIGINS or not value.get("steps"):
+        parameter_route = value.get("request_parameter_route")
+        directory = value.get("directory_check")
+        transfer = helper_value_transfer(operation) if include_helper_transfer else None
+        if not value.get("steps") or not (origin in VERIFIED_OPERAND_ORIGINS or parameter_route or directory or transfer):
             continue
         file_id, call_line, operand_line = target["file_id"], target["api_line"], target["line"]
         if file_id != source["file_id"] or not all(
@@ -117,6 +163,14 @@ def verified_file_operands(row):
                 "Mỗi bước fixed_alternative_* chứng minh một nhánh có thể chạy. Đọc các nhánh "
                 "theo điều kiện tương ứng để xác định giá trị, kể cả vị trí phần tử sau khi xóa."
             )
+        if parameter_route:
+            finding = ("Trên nhánh đọc thành công phần tử tham số HTTP, Java lần được giá trị đến đúng đối số "
+                       "đường dẫn tại thao tác này. Điều kiện giới hạn thư mục cần được đối chiếu riêng.")
+        elif origin in VERIFIED_OPERAND_ORIGINS:
+            finding = ("Trên các nhánh được mô hình hóa, Java xác minh rằng đối số đường dẫn tại đúng thao tác này "
+                       f"được xác định hoàn toàn bởi {VERIFIED_OPERAND_ORIGINS[origin]}.")
+        else:
+            finding = directory["finding"] if directory else value["meaning"]
         yield {
             "api": {
                 "file_id": file_id, "line": call_line, "code": lines[call_line - 1].strip(),
@@ -126,9 +180,12 @@ def verified_file_operands(row):
             "path_operand": {"file_id": file_id, "line": operand_line, "position": target["path_input"]},
             "java_value": {
                 "origin": origin,
-                "finding": ("Trên các nhánh được mô hình hóa, Java xác minh rằng đối số đường dẫn tại đúng "
-                            f"thao tác này được xác định hoàn toàn bởi {VERIFIED_OPERAND_ORIGINS[origin]}."),
+                "finding": finding,
                 "supporting_steps": value["steps"],
+                **({"helper_value_transfer": transfer} if transfer else {}),
+                **({"request_parameter_route": parameter_route} if parameter_route else {}),
+                **({"directory_check": directory} if directory else {}),
+                **({"resolved_dispatch": value["resolved_dispatch"]} if "resolved_dispatch" in value else {}),
                 **branch_scope,
             },
             "joern_status_for_operand": operation["status"],
@@ -163,9 +220,19 @@ def plan(evidence, prompt_profile=BASELINE_PROFILE, *, evidence_layout=BASELINE_
             "files": [{"file_id": source["file_id"], "path": source["path"], "numbered_source": numbered}],
         }
         helpers = include_project_evidence(evidence_prompt, row["project_flow"]) if project else []
-        if project and evidence_layout == OPERAND_FIRST_LAYOUT:
-            if verified := list(verified_file_operands(row)):
-                evidence_prompt["file_operand_evidence"] = verified
+        if project and evidence_layout == DIRECTORY_LAYOUT:
+            if candidates := flow_citation_candidates(row["project_flow"]):
+                evidence_prompt["file_flow_citations"] = candidates
+        if project and evidence_layout != BASELINE_LAYOUT and (verified := list(verified_file_operands(
+            row, include_helper_transfer=evidence_layout == HELPER_TRANSFER_LAYOUT,
+        ))):
+            if evidence_layout in {CITATION_LAYOUT, DIRECTORY_LAYOUT, HELPER_TRANSFER_LAYOUT}:
+                source_lines = {item["file_id"]: item["lines"] for item in (source, *helpers)}
+                for operand in verified:
+                    steps = operand["java_value"]["supporting_steps"]
+                    if candidates := citation_candidates(steps, source_lines):
+                        operand["citation_candidates"] = candidates
+            evidence_prompt["file_operand_evidence"] = verified
         payload = serial(evidence_prompt)
         if len(payload) > MAX_REQUEST_CHARS:
             raise ValueError(f"Path evidence exceeds the prompt bound: {issue_id}")
@@ -192,18 +259,150 @@ def assess_response(result, row):
     if assessment["citations"] != response["citations"]:
         result["warning_citation_added"] = {"origin": "sonarqube_alert",
                                             "reference": assessment["citations"][0]}
+    return response
 
 
-def score(evidence, results, collection, reference):
+def load_saved_reviews(evidence, results):
     manifest, records = read_results(results)
     layout = manifest.get("evidence_layout", BASELINE_LAYOUT)
     profile = manifest.get("prompt_profile", BASELINE_PROFILE)
     config, items = plan(evidence, profile, evidence_layout=layout)
     if any(manifest.get(key) != value for key, value in config.items()) or records.keys() != items.keys():
         raise ValueError("Saved requests do not cover the prepared Path Traversal warnings.")
+    for issue_id, (row, request) in items.items():
+        archived, _ = records[issue_id]
+        if (archived["alert"] != row["alert"] or archived["source"] != row["source"]["sha256"]
+                or archived["request_sha256"] != digest(request)):
+            raise ValueError(f"Saved request differs from the prepared candidate: {issue_id}")
+    return manifest, config, items, records
+
+
+def verify_saved_assessment(result, row):
+    checked = {"ollama_response": result["ollama_response"]}
+    response = assess_response(checked, row)
+    if checked["assessment"] != result["assessment"]:
+        raise ValueError("Saved assessment does not match the original model response.")
+    return response
+
+
+def reusable_reviews(results, config, items, model_digest):
+    """Find valid saved reviews for unchanged requests across evidence exports."""
+    manifest, records = read_results(results)
+    if len(records) != len(manifest["cases"]):
+        raise ValueError("Lượt lưu có mã cảnh báo trùng lặp.")
+    if manifest["model_digest"] != model_digest or any(
+        manifest.get(key) != value for key, value in config.items() if key not in {"evidence_sha256", "evidence_layout"}
+    ):
+        return {}
+
+    reusable = {}
+    for issue_id in items.keys() & records.keys():
+        row, request = items[issue_id]
+        archived, result = records[issue_id]
+        if (not result or "error" in result or archived["alert"] != row["alert"]
+                or archived["source"] != row["source"]["sha256"]
+                or json.dumps(result["request"]) != json.dumps(request)):
+            continue
+        try:
+            verify_saved_assessment(result, row)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        reusable[issue_id] = result
+    return reusable
+
+
+def retry_saved_reviews(evidence, results, output, collection, reference, timeout):
+    manifest, config, items, records = load_saved_reviews(evidence, results)
+    reusable = {}
+    for issue_id, (row, _) in items.items():
+        _, result = records[issue_id]
+        if result and "error" not in result:
+            verify_saved_assessment(result, row)
+            reusable[issue_id] = result
+    if len(reusable) == len(items):
+        raise ValueError("Lượt này đã có phản hồi hợp lệ cho mọi cảnh báo.")
+
+    _, labels, reference_hash = scoring_inputs(evidence, collection, reference, config["analysis_id"])
+    source_report = results.parent / "summary.json"
+    if (any(Path(row["source"]["path"]).stem not in labels for row, _ in items.values())
+            or manifest.get("reference_sha256", reference_hash) != reference_hash
+            or (source_report.is_file() and read(source_report)["reference_sha256"] != reference_hash)):
+        raise ValueError("Nhãn tham chiếu không khớp lượt đang chạy lại.")
+    profile = manifest.get("prompt_profile", BASELINE_PROFILE)
+    output.mkdir(parents=True, exist_ok=False)
+    config.update(retry_source=str(results), reused_response_count=len(reusable), reference_sha256=reference_hash)
+    print(f"Dùng lại {len(reusable)} phản hồi hợp lệ, chạy lại {len(items) - len(reusable)} ca. Lưu tại {output}.", flush=True)
+    run_requests(items, output / "llm", timeout, config, PROMPT_PROFILES[profile], PATH_SCHEMA, assess_response,
+                 expected_model_digest=manifest["model_digest"], reused_results=reusable, stop_on_connection_error=True)
+    result = score(evidence, output / "llm", collection, reference)
+    write(output / "summary.json", result)
+    print(json.dumps(result["qwen"], ensure_ascii=False), flush=True)
+
+
+def audit_citations(evidence, results):
+    manifest, config, items, records = load_saved_reviews(evidence, results)
+    cases = []
+    for issue_id, (row, request) in items.items():
+        archived, result = records[issue_id]
+        case = {"issue_id": issue_id, "sample": Path(row["source"]["path"]).stem,
+                "alert": row["alert"], "request_sha256": archived["request_sha256"]}
+        if result is None or "error" in result:
+            case["status"] = "REVIEW_NOT_AVAILABLE"
+        else:
+            response = verify_saved_assessment(result, row)
+            case.update(model_verdict=response["verdict"], **check_citations(json.loads(request["prompt"]), response))
+        cases.append(case)
+
+    return {
+        "version": CITATION_AUDIT_VERSION,
+        "evidence_sha256": config["evidence_sha256"],
+        "source_review": str(results),
+        "prompt_profile": manifest.get("prompt_profile", BASELINE_PROFILE),
+        "model_digest": manifest["model_digest"],
+        "counts": dict(Counter(case["status"] for case in cases)),
+        "counts_by_verdict": {
+            verdict: dict(Counter(case["status"] for case in cases if case.get("model_verdict") == verdict))
+            for verdict in ("LIKELY_TP", "LIKELY_FP", "UNKNOWN")
+        },
+        "cases": cases,
+    }
+
+
+def review_citations(evidence, results, output, timeout, *, dry_run=False, missing_only=False, compact_context=False):
+    manifest, config, items, records = load_saved_reviews(evidence, results)
+    cases = []
+    for issue_id, (row, request) in items.items():
+        _, result = records[issue_id]
+        response = verify_saved_assessment(result, row) if result and "error" not in result else None
+        cases.append((row, request, response))
+    run_citation_selection(cases, manifest, config["evidence_sha256"], results, output, timeout,
+                           dry_run=dry_run, missing_only=missing_only, compact_context=compact_context)
+
+
+def explain_java_citations(evidence, results):
+    manifest, config, items, records = load_saved_reviews(evidence, results)
+    cases = []
+    for issue_id, (row, request) in items.items():
+        archived, result = records[issue_id]
+        case = {"issue_id": issue_id, "sample": Path(row["source"]["path"]).stem,
+                "request_sha256": archived["request_sha256"]}
+        if not result or "error" in result:
+            case.update(status="REVIEW_NOT_AVAILABLE", model_verdict=None, verified_java_explanations=[])
+        else:
+            verdict = verify_saved_assessment(result, row)["verdict"]
+            proofs = verified_java_explanations(row, json.loads(request["prompt"]), verdict)
+            status = "VERIFIED_JAVA_EXPLANATION" if proofs else "NO_SUPPORTED_JAVA_EXPLANATION"
+            case.update(status=status, model_verdict=verdict, verified_java_explanations=proofs)
+        cases.append(case)
+    return {"version": "path-java-explanations-v1", "source_review": str(results),
+            "model_digest": manifest["model_digest"], "evidence_sha256": config["evidence_sha256"],
+            "counts": dict(Counter(case["status"] for case in cases)), "cases": cases}
+
+
+def scoring_inputs(evidence, collection, reference, analysis_id):
     collection_manifest = read(collection / "manifest.json")
     evidence_manifest = read(evidence.parent / "manifest.json")
-    if (collection_manifest["analysis_id"] != config["analysis_id"]
+    if (collection_manifest["analysis_id"] != analysis_id
             or any(sha256((collection / name).read_bytes()).hexdigest() != expected
                    for name, expected in evidence_manifest["collection_hashes"].items())):
         raise ValueError("The reference collection differs from the prepared collection.")
@@ -213,25 +412,27 @@ def score(evidence, results, collection, reference):
     collected = {Path(path).stem for path in collection_manifest["source_hashes"]}
     if not labels or labels.keys() - collected or any(type(label) is not bool for label in labels.values()):
         raise ValueError("Invalid labels for the CWE-22 benchmark samples.")
+    return evidence_manifest, labels, sha256(reference_bytes).hexdigest()
 
+
+def score(evidence, results, collection, reference):
+    manifest, config, items, records = load_saved_reviews(evidence, results)
+    layout = manifest.get("evidence_layout", BASELINE_LAYOUT)
+    profile = manifest.get("prompt_profile", BASELINE_PROFILE)
+    evidence_manifest, labels, reference_hash = scoring_inputs(evidence, collection, reference, config["analysis_id"])
     cases, counts, warned = [], Counter(), set()
     for issue_id, (row, request) in items.items():
-        archived, result = records[issue_id]
+        _, result = records[issue_id]
         alert, source = row["alert"], row["source"]
-        if (archived["alert"] != alert or archived["source"] != source["sha256"]
-                or archived["request_sha256"] != digest(request) or not result):
-            raise ValueError(f"Incomplete or mismatched model result: {issue_id}")
+        if not result:
+            raise ValueError(f"Incomplete model result: {issue_id}")
         name = Path(source["path"]).stem
         truth = labels[name]
         warned.add(name)
         if "error" in result:
             verdict = "ERROR"
         else:
-            checked = {"ollama_response": result["ollama_response"]}
-            assess_response(checked, row)
-            if checked["assessment"] != result["assessment"]:
-                raise ValueError("Saved assessment does not match the original model response.")
-            verdict = result["assessment"]["verdict"]
+            verdict = verify_saved_assessment(result, row)["verdict"]
         if verdict == "LIKELY_TP":
             outcome = "TP" if truth else "FP"
         elif verdict == "LIKELY_FP":
@@ -280,18 +481,20 @@ def score(evidence, results, collection, reference):
                 if "java_operand_value" in op["target"]
             ))
             java["project_flow"]["pruned_cpg_paths"] = evidence_manifest["pruned_cpg_paths"]
+    errors = counts["ERROR_POS"] + counts["ERROR_NEG"]
     return {
         "state": "COMPLETED", "analysis_id": config["analysis_id"], "model_digest": manifest["model_digest"],
         **({"prompt_profile": profile} if profile != BASELINE_PROFILE else {}),
         **({"evidence_layout": layout} if layout != BASELINE_LAYOUT else {}),
         "scope": scope,
         "evidence_sha256": config["evidence_sha256"],
-        "reference_sha256": sha256(reference_bytes).hexdigest(),
+        "reference_sha256": reference_hash,
         "sonarqube": {"samples": len(labels), "warnings": len(cases), "warned_samples": len(warned),
                       "sample_confusion": dict(scanner),
                       "positive_samples_without_warning": sorted(name for name in labels if labels[name] and name not in warned)},
         "java_evidence": java,
-        "qwen": {"warnings": len(cases), "correct": counts["TP"] + counts["TN"], "counts": dict(counts)},
+        "qwen": {"warnings": len(cases), "valid_responses": len(cases) - errors, "errors": errors,
+                 "correct": counts["TP"] + counts["TN"], "counts": dict(counts)},
         "cases": cases,
     }
 
@@ -301,28 +504,58 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     review = modes.add_parser("run")
     report = modes.add_parser("score")
-    for command in (review, report):
+    retry = modes.add_parser("retry", help="Chạy lại ca chưa có phản hồi hợp lệ trong một lượt mới.")
+    audit = modes.add_parser("audit-citations", help="Kiểm tra dẫn chứng trong phản hồi Qwen đã lưu.")
+    select = modes.add_parser("review-citations", help="Chọn dẫn chứng theo vai trò cho các kết luận đã lưu.")
+    select.add_argument("--missing-only", action="store_true", help="Bỏ qua ca đã đủ dẫn chứng.")
+    select.add_argument("--compact-context", action="store_true",
+                        help="Gửi đoạn mã quanh tọa độ bằng chứng và dòng cần đối chiếu.")
+    explain = modes.add_parser("explain-java-citations", help="Tạo giải thích từ bằng chứng Java đã lưu, không gọi Qwen.")
+    for command in (review, report, retry, audit, select, explain):
         command.add_argument("evidence", type=Path)
         command.add_argument("--out", type=Path, required=True)
-    review.add_argument("--dry-run", action="store_true")
-    review.add_argument("--timeout", type=int, default=900)
+    for command in (review, select):
+        command.add_argument("--dry-run", action="store_true")
+        command.add_argument("--timeout", type=int, default=900)
+    retry.add_argument("--timeout", type=int, default=1800)
     review.add_argument("--prompt-profile", choices=PROMPT_PROFILES, default=BASELINE_PROFILE)
     review.add_argument("--evidence-layout", choices=EVIDENCE_LAYOUTS, default=BASELINE_LAYOUT,
-                        help="Present verified Java values alongside the exact file operand.")
-    report.add_argument("--results", type=Path, required=True)
-    report.add_argument("--collection", type=Path, required=True)
-    report.add_argument("--reference", type=Path, required=True)
+                        help="Present verified Java values and optional citation candidates beside the file operand.")
+    for command in (report, retry, audit, select, explain):
+        command.add_argument("--results", type=Path, required=True)
+    for command in (report, retry):
+        command.add_argument("--collection", type=Path, required=True)
+        command.add_argument("--reference", type=Path, required=True)
     args = parser.parse_args()
     if args.mode == "run":
         config, items = plan(args.evidence, args.prompt_profile, evidence_layout=args.evidence_layout)
         run_requests(items, args.out, args.timeout, config, PROMPT_PROFILES[args.prompt_profile],
                      PATH_SCHEMA, assess_response, dry_run=args.dry_run)
-    else:
+        return
+    if args.mode == "review-citations":
+        review_citations(args.evidence, args.results, args.out, args.timeout, dry_run=args.dry_run,
+                         missing_only=args.missing_only, compact_context=args.compact_context)
+        return
+    if args.mode == "retry":
+        if args.timeout <= 0:
+            parser.error("--timeout phải lớn hơn 0")
+        retry_saved_reviews(args.evidence, args.results, args.out, args.collection, args.reference, args.timeout)
+        return
+    if args.mode == "score":
         result = score(args.evidence, args.results, args.collection, args.reference)
-        with args.out.open("x", encoding="utf-8") as stream:
-            json.dump(result, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        print(json.dumps({key: result[key] for key in ("sonarqube", "java_evidence", "qwen")}, ensure_ascii=False))
+        status = {key: result[key] for key in ("sonarqube", "java_evidence", "qwen")}
+    elif args.mode == "explain-java-citations":
+        result = explain_java_citations(args.evidence, args.results)
+        status = result["counts"]
+    else:
+        result = audit_citations(args.evidence, args.results)
+        status = {key: result[key] for key in ("counts", "counts_by_verdict")}
+    with args.out.open("x", encoding="utf-8") as stream:
+        json.dump(result, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    print(json.dumps(status, ensure_ascii=False))
+    if args.mode in {"audit-citations", "explain-java-citations"}:
+        print(args.out)
 
 
 if __name__ == "__main__":

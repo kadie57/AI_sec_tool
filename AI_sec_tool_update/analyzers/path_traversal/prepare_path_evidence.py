@@ -18,6 +18,7 @@ SUPPORTED_VERSIONS = {"path-evidence-v1", VERSION}
 RULES = frozenset({"findbugs:PATH_TRAVERSAL_IN", "findsecbugs:PATH_TRAVERSAL_IN"})
 PROBE = Path(__file__).with_name("evidence") / "PathEvidenceProbe.java"
 LOCAL_FLOW = PROBE.with_name("PathLocalFlow.java")
+FACTORY_DISPATCH = PROBE.with_name("PathFactoryDispatch.java")
 FILE_OPERATIONS = {"file_read", "file_write", "file_io", "file_metadata"}
 PATH_ROLES = {"path_construction", *FILE_OPERATIONS}
 VALUE_ORIGINS = {
@@ -174,6 +175,7 @@ def export_evidence(collection, source_root, output, classpath=()):
                 "collection_hashes": collection_hashes,
                 "probe_sha256": sha256(PROBE.read_bytes()).hexdigest(),
                 "local_flow_sha256": sha256(LOCAL_FLOW.read_bytes()).hexdigest(),
+                "factory_dispatch_sha256": sha256(FACTORY_DISPATCH.read_bytes()).hexdigest(),
                 "classpath": [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()} for path in jars],
                 "scope": "One Java file per probe; typed API locations and bounded same-method path uses."}
     save_json(output / "manifest.json", metadata)
@@ -184,7 +186,8 @@ def export_evidence(collection, source_root, output, classpath=()):
             classes, empty = stage / "classes", stage / "empty"
             classes.mkdir()
             empty.mkdir()
-            run_command(["javac", "--release", "17", "-proc:none", "-d", str(classes), str(PROBE), str(LOCAL_FLOW)],
+            run_command(["javac", "--release", "17", "-proc:none", "-d", str(classes),
+                         str(PROBE), str(LOCAL_FLOW), str(FACTORY_DISPATCH)],
                         output / "javac.log", 60, cwd=stage)
             for index, row in enumerate(rows.values(), 1):
                 source = row["source"]

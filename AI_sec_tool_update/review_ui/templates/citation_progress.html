@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}{{ run.name }}{% endblock %}
+{% block content %}
+<a class="back-link" href="{{ url_for('index') }}">Tất cả lượt phân tích</a>
+<div class="page-heading">
+  <div>
+    <p class="heading-meta"><span class="category cwe-{{ run.cwe }}">{{ run.category }}</span><span>{{ run.updated | local_time }}</span></p>
+    <h1>Rà dẫn chứng</h1>
+    <p class="run-heading">{{ run.name }}</p>
+  </div>
+  <div class="progress-block">
+    <strong>{{ run.saved }} / {{ run.total }} ca đã lưu</strong>
+    <progress value="{{ run.saved }}" max="{{ run.total }}" aria-label="Tiến độ rà dẫn chứng"></progress>
+  </div>
+</div>
+<div class="stats" aria-label="Kết quả rà dẫn chứng">
+  <article><span>Đủ vai trò dẫn chứng</span><strong>{{ counts.complete }}</strong></article>
+  <article><span>Còn thiếu dẫn chứng</span><strong>{{ counts.incomplete }}</strong></article>
+  <article><span>Đang chờ phản hồi</span><strong>{{ counts.pending }}</strong></article>
+  <article><span>Lỗi phản hồi</span><strong>{{ counts.error }}</strong></article>
+</div>
+{% if original %}
+<a href="{{ url_for('run_detail', name=original) }}">Xem cảnh báo, mã nguồn và nhãn của lượt gốc</a>
+{% endif %}
+{% endblock %}
