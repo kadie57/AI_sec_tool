@@ -5,66 +5,428 @@ import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
+from analyzers.command_injection.command_evidence_ids import evidence_schema
+from analyzers.command_injection.command_focused_review import plan_focused_reviews
+from analyzers.command_injection.command_support import bind_child_environment
 from analyzers.command_injection.run_command_review import (
     CONTEXTUAL_LAYOUT, assess, command_schema, load_collection, plan_requests, prepare_evidence,
 )
 from common.run_io import save_json
 
 
+def reference(line, file_id="F0"):
+    return {"file_id": file_id, "line": line}
+
+
+def command_path(path_id, origin, effect, source=(), steps=(), argument_line=2):
+    return {"path_id": path_id, "value_origin": origin, "Source": list(source), "Steps": list(steps),
+            "Sink": {"file_id": "F0", "argument_line": argument_line, "effect": effect}}
+
+
 class CommandCitationTest(unittest.TestCase):
+    def row(self, *paths, resources=()):
+        return {
+            "alert": {"start_line": 3, "end_line": 3},
+            "source": {"file_id": "F0", "lines": ["read input", "argument value", "launch process"]},
+            "helpers": [{"file_id": "F1", "path": "support.txt",
+                         "lines": ["resource header", "consume environment variable"]}],
+            "review_context": {"paths": list(paths), "resource_candidates": list(resources)},
+            "infer_path_selection": False,
+        }
+
+    def response(self, verdict, citations, *paths):
+        payload = {"explanation": "Model explanation.", "verdict": verdict,
+                   "citations": citations, "path_ids": list(paths)}
+        return {"ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 20,
+                                     "response": json.dumps(payload)}}
+
     def test_launch_citation_alone_does_not_support_a_decisive_verdict(self):
-        warning = {"file_id": "F0", "line": 2}
-        supporting = {"file_id": "F0", "line": 1}
-        row = {"alert": {"start_line": 2, "end_line": 2}, "helpers": [],
-               "source": {"file_id": "F0", "lines": ["String value = input;", "review(value);"]}}
+        warning, supporting = reference(3), reference(1)
+        row = self.row(command_path("P1", "http_input_in_value", "program_selection", source=(supporting,)))
         self.assertEqual(command_schema(row)["properties"]["citations"]["minItems"], 2)
-
-        def result(citations):
-            response = {"explanation": "The value is passed to the invocation.",
-                        "citations": citations, "verdict": "LIKELY_TP"}
-            return {"ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 20,
-                                         "response": json.dumps(response)}}
-
         for citations in ([warning], [warning, warning]):
             with self.subTest(citations=citations), self.assertRaisesRegex(ValueError, "supporting evidence"):
-                assess(result(citations), row)
-        reviewed = result([warning, supporting])
+                assess(self.response("LIKELY_TP", citations, "P1"), row)
+        reviewed = self.response("LIKELY_TP", [warning, supporting], "P1")
         assess(reviewed, row)
+        self.assertEqual(reviewed["assessment"]["verdict"], "LIKELY_TP")
         self.assertEqual(reviewed["assessment"]["citations"], [warning, supporting])
+        bound = self.response("LIKELY_TP", [supporting], "P1")
+        assess(bound, row)
+        self.assertEqual(bound["assessment"]["citations"], [warning, supporting])
+        self.assertEqual(bound["warning_citation_added"], {"origin": "sonarqube_alert", "reference": warning})
+        self.assertEqual(json.loads(bound["ollama_response"]["response"])["citations"], [supporting])
 
     def test_single_source_line_does_not_force_duplicate_citations(self):
         row = {"source": {"lines": ["", "class Example {}", " "]}}
         self.assertNotIn("minItems", command_schema(row)["properties"]["citations"])
 
     def test_environment_verdict_needs_evidence_at_both_ends(self):
-        row = {
-            "alert": {"start_line": 3, "end_line": 3},
-            "source": {"file_id": "F0", "lines": ["read input", "build command", "launch process"]},
-            "helpers": [{"file_id": "F1", "lines": ["resource header", "consume environment variable"]}],
-            "citation_support": {"input": set(), "fixed": {("F0", 2)},
-                                 "environment": {("F0", 1)}, "resource_files": {"F1"},
-                                 "resource_consumers": {("F1", 2)}},
-        }
-
-        def response(*refs):
-            payload = {"explanation": "The child consumes the environment operand.", "verdict": "LIKELY_TP",
-                       "citations": [{"file_id": fid, "line": line} for fid, line in (("F0", 3), *refs)]}
-            return {"ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 20,
-                                         "response": json.dumps(payload)}}
-
-        with self.assertRaisesRegex(ValueError, "traced process operand"):
-            assess(response(("F0", 2), ("F1", 1)), row)
-        with self.assertRaisesRegex(ValueError, "linked process resource"):
-            assess(response(("F0", 1)), row)
-        with self.assertRaisesRegex(ValueError, "linked process resource"):
-            assess(response(("F0", 1), ("F1", 1)), row)
-        valid = response(("F0", 1), ("F1", 2))
+        row = self.row(command_path("P1", "http_input_in_value", "environment",
+                                    source=(reference(1),), steps=(reference(2),)),
+                       resources=({"consumer_candidates": [reference(2, "F1")]},))
+        warning = reference(3)
+        for citations, expected in (
+            ([warning, reference(1), reference(2, "F1")], "missing_environment_assignment_citation"),
+            ([warning, reference(2), reference(1, "F1")], "missing_environment_consumer_citation"),
+        ):
+            with self.subTest(expected=expected):
+                unchecked = self.response("LIKELY_TP", citations, "P1")
+                assess(unchecked, row)
+                self.assertEqual(unchecked["assessment"]["verdict"], "UNKNOWN")
+                self.assertEqual(unchecked["evidence_validation"]["reason"], expected)
+                self.assertEqual(unchecked["model_verdict"], "LIKELY_TP")
+        valid = self.response("LIKELY_TP", [warning, reference(2), reference(2, "F1")], "P1")
         assess(valid, row)
         self.assertEqual(valid["assessment"]["verdict"], "LIKELY_TP")
+
+    def test_verdict_checks_alternatives_and_the_selected_operand(self):
+        source, shared, warning = reference(1), reference(2), reference(3)
+        constant = command_path("P1", "fixed_text", "interpreter_text", steps=(shared,))
+        tainted = command_path("P2", "http_input_in_value", "interpreter_text", source=(source,), steps=(shared,))
+        wrong_polarity = self.response("LIKELY_FP", [warning, shared], "P1")
+        assess(wrong_polarity, self.row(constant, tainted))
+        self.assertEqual(wrong_polarity["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(wrong_polarity["evidence_validation"]["status"], "conflicted")
+        self.assertEqual(wrong_polarity["evidence_validation"]["path_ids"], ["P2"])
+
+        wrong_path = self.response("LIKELY_TP", [warning, shared], "P1")
+        assess(wrong_path, self.row(constant, tainted))
+        self.assertEqual(wrong_path["evidence_validation"]["reason"], "missing_matching_input_path_citation")
+        no_path = self.response("LIKELY_TP", [warning, shared], "P1")
+        assess(no_path, self.row(constant))
+        self.assertEqual(no_path["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(no_path["evidence_validation"]["reason"], "positive_without_confirmed_input_path")
+
+        bounded = self.row(constant)
+        bounded["review_context"]["omitted_value_paths"] = 1
+        verdict = self.response("LIKELY_FP", [warning, shared], "P1")
+        assess(verdict, bounded)
+        self.assertEqual(verdict["evidence_validation"]["reason"], "negative_proof_incomplete")
+
+    def test_data_argument_does_not_prove_process_control(self):
+        source = reference(1)
+        row = self.row(command_path("P1", "http_input_in_value", "argument", source=(source,)))
+        result = self.response("LIKELY_TP", [reference(3), source], "P1")
+        assess(result, row)
+        self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(result["evidence_validation"]["reason"], "input_effect_on_execution_unverified")
+        invalid = self.response("LIKELY_TP", [reference(3), source], "P2")
+        assess(invalid, row)
+        self.assertEqual(invalid["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(invalid["evidence_validation"]["reason"], "invalid_path_selection")
+
+    def test_missing_path_ids_are_restored_only_for_equivalent_operands(self):
+        warning, fixed = reference(3), reference(2)
+        first = command_path("P1", "fixed_text", "command_text", steps=(fixed,))
+        other_branch = command_path("P2", "fixed_text", "command_text", steps=(fixed,))
+        result = self.response("LIKELY_FP", [warning, fixed])
+        assess(result, self.row(first, other_branch))
+        self.assertEqual(result["assessment"]["verdict"], "LIKELY_FP")
+        self.assertEqual(result["evidence_validation"]["selection"], "restored_from_citations")
+        self.assertEqual(result["evidence_validation"]["path_ids"], ["P1", "P2"])
+
+        other_branch["Sink"]["operand_index"] = 1
+        result = self.response("LIKELY_FP", [warning, fixed])
+        assess(result, self.row(first, other_branch))
+        self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(result["evidence_validation"]["reason"], "ambiguous_path_selection")
+
+    def test_shared_step_cannot_restore_positive_path_selection(self):
+        source, shared, warning = reference(1), reference(2), reference(3)
+        fixed = command_path("P1", "fixed_text", "program_selection", steps=(shared,))
+        variable = command_path("P2", "http_input_in_value", "program_selection", source=(source,), steps=(shared,))
+        row = self.row(fixed, variable)
+        missing = self.response("LIKELY_TP", [warning, shared])
+        assess(missing, row)
+        self.assertEqual(missing["evidence_validation"]["reason"], "missing_matching_input_path_citation")
+        unique = self.response("LIKELY_TP", [warning, shared, source])
+        assess(unique, row)
+        self.assertEqual(unique["assessment"]["verdict"], "LIKELY_TP")
+        self.assertEqual(unique["evidence_validation"]["path_ids"], ["P2"])
+
+    def test_focused_review_restricts_selection_to_the_interpreter_operand(self):
+        source, argument, warning = reference(1), reference(2), reference(3)
+        ordinary = command_path("P1", "http_input_in_value", "argument", source=(source,))
+        interpreter = command_path("P2", "http_input_in_value", "interpreter_text",
+                                   source=(source,), steps=(argument,))
+        interpreter["Sink"]["line"] = 3
+        row = self.row(ordinary, interpreter)
+        row["source"]["path"] = "Example.java"
+        selected, plan = plan_focused_reviews({"issue": (row, {})},
+                                              {"issue": {"assessment": {"verdict": "UNKNOWN"}}}, command_schema)
+        focused, request = selected["issue"]
+        self.assertEqual(plan[0]["path_ids"], ["P2"])
+        self.assertEqual([path["path_id"] for path in json.loads(request["prompt"])["paths"]], ["P2"])
+
+        for paths, citations, reason in (
+            (("P1",), [warning, source, argument], "invalid_path_selection"),
+            (("P2",), [warning, source], "missing_execution_operand_citation"),
+            (("P2",), [warning, source, argument], "execution_operand_supported"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.response("LIKELY_TP", citations, *paths)
+                assess(result, focused)
+                self.assertEqual(result["evidence_validation"]["reason"], reason)
+
+    def plan_evidence_ids(self, row):
+        row["source"]["path"] = "Example.java"
+        selected, _ = plan_focused_reviews({"issue": (row, {})},
+                                          {"issue": {"assessment": {"verdict": "UNKNOWN"}}},
+                                          evidence_schema, use_evidence_ids=True)
+        return selected["issue"]
+
+    def evidence_response(self, verdict, ids):
+        payload = {"explanation": "Model explanation.", "verdict": verdict, "evidence_ids": ids}
+        return {"ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 20,
+                                     "response": json.dumps(payload)}}
+
+    def test_evidence_ids_bind_environment_assignment_and_child_use(self):
+        path = command_path("P1", "http_input_in_value", "environment",
+                            source=(reference(1),), steps=(reference(2),))
+        path["Sink"]["line"] = 3
+        resource = {"reference": reference(1, "F1"), "resource_file_id": "F1",
+                    "consumer_candidates": [reference(2, "F1")]}
+        row, request = self.plan_evidence_ids(self.row(path, resources=(resource,)))
+        prompt = json.loads(request["prompt"])
+        self.assertEqual(request["format"]["properties"]["evidence_ids"]["items"]["enum"], ["E1"])
+        self.assertEqual(prompt["evidence"]["E1"]["references"]["environment_assignment"], [reference(2)])
+        self.assertEqual(prompt["evidence"]["E1"]["references"]["child_use"], [reference(2, "F1")])
+
+        result = self.evidence_response("LIKELY_TP", ["E1"])
+        assess(result, row)
+        self.assertEqual(result["assessment"]["verdict"], "LIKELY_TP")
+        self.assertIn(reference(2, "F1"), result["assessment"]["citations"])
+        self.assertEqual(result["evidence_selection"], {"evidence_ids": ["E1"], "path_ids": ["P1"]})
+        self.assertEqual(result["evidence_validation"]["selection"], "model_supplied_evidence_ids")
+
+        for ids, verdict, reason in (
+            (["E2"], "LIKELY_TP", "invalid_evidence_selection"),
+            (["E1", "E1"], "LIKELY_TP", "invalid_evidence_selection"),
+            ([], "LIKELY_TP", "missing_evidence_selection"),
+            (["E1"], "LIKELY_FP", "input_path_reaches_execution_operand"),
+            ([], "UNKNOWN", "model_abstained"),
+        ):
+            with self.subTest(ids=ids, verdict=verdict):
+                result = self.evidence_response(verdict, ids)
+                assess(result, row)
+                self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
+                self.assertEqual(result["evidence_validation"]["reason"], reason)
+
+    def test_pinned_child_requires_the_same_environment_name_and_an_execution_effect(self):
+        lookup, warning = reference(1, "F1"), reference(3)
+        resource = {"resource_file_id": "F1", "reference": lookup, "consumer_candidates": [reference(2, "F1")]}
+        path = command_path("P1", "http_input_in_value", "environment", source=(reference(1),), steps=(reference(2),))
+        path["Sink"]["line"] = 3
+        row = self.row(path, resources=(resource,))
+        row["review_context"]["environment_analysis"] = "pinned_child_v1"
+        helper = row["helpers"][0]
+        helper.update(path="child.sh", lines=["#!/bin/sh", "$TARGET"])
+        for name, program_ids, line, effect in (
+            ("OTHER", {"F1"}, "$TARGET", None),
+            ("TARGET", {"F2"}, "$TARGET", None),
+            ("TARGET", {"F1"}, 'echo "$TARGET"', "data_only"),
+            ("TARGET", {"F1"}, "$TARGET", "program_selection"),
+        ):
+            with self.subTest(name=name, program_ids=program_ids, line=line):
+                helper["lines"][1] = line
+                uses = bind_child_environment(name, program_ids, [resource], {"F1": helper})
+                self.assertEqual([use["effect"] for use in uses], [effect] if effect else [])
+                path.update(environment_control={"fixed_name": name}, child_environment_uses=uses)
+                result = self.response("LIKELY_TP", [warning, reference(2), reference(2, "F1")], "P1")
+                assess(result, row)
+                expected = "LIKELY_TP" if effect == "program_selection" else "UNKNOWN"
+                self.assertEqual(result["assessment"]["verdict"], expected)
+        focused, _ = self.plan_evidence_ids(row)
+        abstained = self.evidence_response("UNKNOWN", ["E1"])
+        assess(abstained, focused)
+        self.assertEqual(abstained["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(abstained["evidence_validation"]["review_flag"]["reason"],
+                         "abstained_on_verified_child_execution")
+
+    def test_fixed_evidence_exposes_the_branch_and_helper_return_and_preserves_unknown(self):
+        path = command_path("P1", "fixed_text", "interpreter_text",
+                            steps=(reference(1), reference(2), reference(2, "F1")), argument_line=3)
+        path["Sink"]["line"] = 3
+        row = self.row(path)
+        row["source"]["lines"] = ["int n = 1;", 'if (n == 1) value = "fixed";', "launch process"]
+        row["helpers"][0]["lines"][1] = 'return "fixed";'
+        row, request = self.plan_evidence_ids(row)
+        data = json.loads(request["prompt"])
+        self.assertEqual(next(iter(data)), "static_analysis")
+        self.assertEqual(data["static_analysis"]["operand_origins"], {"interpreter_text": ["fixed_text"]})
+        proof = data["evidence"]["E1"]
+        self.assertEqual(proof["references"]["branch_condition"], [reference(2)])
+        self.assertEqual(proof["references"]["literal_return"], [reference(2, "F1")])
+        self.assertIn('F1:2 return "fixed";', proof["static_steps"])
+        for verdict, expected in (("LIKELY_TP", "UNKNOWN"), ("LIKELY_FP", "LIKELY_FP"), ("UNKNOWN", "UNKNOWN")):
+            with self.subTest(verdict=verdict):
+                result = self.evidence_response(verdict, ["E1"])
+                assess(result, row)
+                self.assertEqual(result["assessment"]["verdict"], expected)
 
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17 is required")
 class CommandReviewTest(unittest.TestCase):
+    def test_string_exec_only_binds_a_verified_single_token_resource_path(self):
+        body = """package javax.servlet;
+import java.io.File;
+interface ServletRequest { String getParameter(String key); }
+class Example {
+    void inspect(ServletRequest request) throws Exception {
+        String script = new File(Example.class.getClassLoader().getResource("fixture.sh").toURI().getPath()).getAbsolutePath();
+        String value = request.getParameter("sample");
+        Runtime.getRuntime().exec(script, new String[]{value});
+        Runtime.getRuntime().exec(new String[]{script}, new String[]{value});
+    }
+}
+"""
+        name = "src/main/resources/fixture.sh"
+        lines = ["#!/bin/sh", 'echo "$OUTPUT"']
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        for directory_name, expected in (("classpath", True), ("class path", False)):
+            with self.subTest(directory_name=directory_name), TemporaryDirectory() as work:
+                root = Path(work)
+                script_path = root / directory_name / "fixture.sh"
+                support = {name: {"path": name, "sha256": sha256("\n".join(lines).encode()).hexdigest(),
+                                  "lines": lines, "java": False, "launch_path": str(script_path)}}
+                rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                                    "scanner_api": None, "source": source} for line in (8, 9)}
+                prepare_evidence(rows, root / "evidence", [], value_evidence=True, support=support)
+                for line, matches in (("8", expected), ("9", True)):
+                    anchor, = rows[line]["java_evidence"]["anchors"]
+                    env, = [value for value in anchor["command_values"] if value["role"] == "environment"]
+                    self.assertEqual(env.get("child_programs"), [name] if matches else None)
+                    launch = "runtime_string_first_token" if line == "8" and matches else None
+                    self.assertEqual(env.get("environment_launch"), launch)
+
+    def test_request_query_slice_requires_matching_located_offsets(self):
+        body = """package javax.servlet.http;
+import java.io.File;
+import java.net.URLDecoder;
+interface HttpServletRequest { String getQueryString(); }
+class Example {
+    void inspect(HttpServletRequest request) throws Exception {
+        String script = new File(Example.class.getClassLoader().getResource("fixture.sh").toURI().getPath()).getAbsolutePath();
+        String query = request.getQueryString();
+        String field = "sample=";
+        int start = query.indexOf(field);
+        if (start == -1) return;
+        int end = query.indexOf("&", start);
+        if (end == -1) return;
+        String decoded = URLDecoder.decode(query.substring(start + field.length(), end), "UTF-8");
+        Runtime.getRuntime().exec(new String[]{script}, new String[]{decoded});
+        String other = request.getQueryString();
+        String unproven = URLDecoder.decode(other.substring(start + field.length(), end), "UTF-8");
+        Runtime.getRuntime().exec(new String[]{script}, new String[]{unproven});
+    }
+}
+"""
+        name = "src/main/resources/fixture.sh"
+        script = '#!/bin/sh\necho "$OUTPUT"\n'
+        support = {name: {"path": name, "sha256": sha256(script.encode()).hexdigest(),
+                          "lines": script.splitlines(), "java": False}}
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                            "scanner_api": None, "source": source} for line in (15, 18)}
+        with TemporaryDirectory() as work:
+            prepare_evidence(rows, Path(work) / "evidence", [], value_evidence=True, support=support)
+        for line, expected in (("15", "*"), ("18", None)):
+            with self.subTest(line=line):
+                anchor, = rows[line]["java_evidence"]["anchors"]
+                env, = [value for value in anchor["command_values"] if value["role"] == "environment"]
+                self.assertEqual(env["origin"], "http_input_in_value")
+                self.assertEqual(env.get("environment_control"), expected)
+                if expected:
+                    self.assertEqual({step["kind"] for step in env["environment_transformations"]},
+                                     {"query_value_slice", "url_decode"})
+
+    def test_environment_name_proof_preserves_whole_entries_and_rejects_content_guards(self):
+        body = """package javax.servlet;
+import java.io.File;
+interface ServletRequest { String getParameter(String key); }
+class Example {
+    void inspect(ServletRequest request) throws Exception {
+        String script = new File(Example.class.getClassLoader().getResource("fixture.sh").toURI().getPath()).getAbsolutePath();
+        String value = request.getParameter("sample");
+        Runtime.getRuntime().exec(new String[]{script}, new String[]{value});
+        Runtime.getRuntime().exec(new String[]{script}, new String[]{"OUTPUT=" + value});
+        if ("fixed".equals(value)) {
+            Runtime.getRuntime().exec(new String[]{script}, new String[]{value});
+        }
+    }
+}
+"""
+        name = "src/main/resources/fixture.sh"
+        text = '#!/bin/sh\necho "$OUTPUT"\n'
+        support = {name: {"path": name, "sha256": sha256(text.encode()).hexdigest(),
+                          "lines": text.splitlines(), "java": False}}
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                            "scanner_api": None, "source": source} for line in (8, 9, 11)}
+        with TemporaryDirectory() as directory:
+            prepare_evidence(rows, Path(directory) / "evidence", [], value_evidence=True, support=support)
+        for issue, expected in (("8", "*"), ("9", "OUTPUT"), ("11", None)):
+            with self.subTest(issue=issue):
+                anchor, = rows[issue]["java_evidence"]["anchors"]
+                env, = [value for value in anchor["command_values"] if value["role"] == "environment"]
+                self.assertEqual(env["origin"], "http_input_in_value")
+                self.assertEqual(env.get("environment_control"), expected)
+                self.assertEqual(env.get("child_programs"), [name] if expected else None)
+
+    def test_runtime_operands_require_a_pinned_resource_and_no_directory_writer(self):
+        body = """import java.io.File;
+import java.net.URL;
+class Example {
+    private static File lookup(String name, ClassLoader loader) {
+        URL url = loader.getResource(name);
+        if (url != null) {
+            try { return new File(url.toURI().getPath()); }
+            catch (Exception ignored) {}
+        }
+        return null;
+    }
+    void inspect(String name) throws Exception {
+        File directory = new File(System.getProperty("user.dir"));
+        File pinned = lookup("fixture.sh", Example.class.getClassLoader());
+        Runtime.getRuntime().exec(new String[]{pinned.getAbsolutePath()}, null, directory);
+        File candidate = lookup(name, Example.class.getClassLoader());
+        Runtime.getRuntime().exec(new String[]{candidate.getAbsolutePath()}, null, directory);
+    }
+}
+"""
+        resource = "src/main/resources/fixture.sh"
+        script = "#!/bin/sh\nexit 0\n"
+        support = {resource: {"path": resource, "sha256": sha256(script.encode()).hexdigest(),
+                              "lines": script.splitlines(), "java": False}}
+        rows = {}
+        for name, text in (("Example", body), ("Writer", body.replace("Example", "Writer").replace(
+                "File directory", 'System.setProperty("user.dir", name); File directory'))):
+            source = {"file_id": "F0", "path": name + ".java", "sha256": sha256(text.encode()).hexdigest(),
+                      "lines": text.splitlines()}
+            for line in (15, 17):
+                key = f"{name}:{line}"
+                rows[key] = {"alert": {"issue_id": key, "start_line": line, "end_line": line},
+                             "scanner_api": None, "source": source}
+        with TemporaryDirectory() as directory:
+            prepare_evidence(rows, Path(directory) / "evidence", [], value_evidence=True, support=support)
+        items = plan_requests(rows, CONTEXTUAL_LAYOUT)
+
+        def operand(issue, effect):
+            paths = items[issue][0]["review_context"]["paths"]
+            value, = (path for path in paths if path["Sink"]["effect"] == effect)
+            return value
+
+        pinned = operand("Example:15", "program_selection")
+        self.assertEqual(pinned["value_origin"], "pinned_program")
+        self.assertEqual(pinned["program_resource_ids"], ["F1"])
+        self.assertEqual(operand("Example:17", "program_selection")["value_origin"], "unresolved")
+        self.assertEqual(operand("Example:15", "working_directory")["value_origin"], "process_configuration")
+        self.assertEqual(operand("Writer:15", "working_directory")["value_origin"], "unresolved")
+
     def test_context_binds_http_to_the_exact_slot_without_certifying_mutated_vectors(self):
         source = """package javax.servlet;
 interface ServletRequest { String getParameter(String name); }
@@ -101,6 +463,7 @@ class Example {
         self.assertEqual([(path["Sink"]["role"], path["value_origin"]) for path in context["7"]["paths"]],
                          [("executable", "fixed_text"), ("argument", "http_input_in_value")])
         argument = context["7"]["paths"][1]
+        self.assertEqual(argument["Sink"]["effect"], "argument")
         self.assertEqual(argument["Source"], [{"file_id": "F0", "line": 5}])
         self.assertIn({"file_id": "F0", "line": 6}, argument["Steps"])
         self.assertEqual((argument["Sink"]["line"], argument["Sink"]["argv_index"]), (7, 1))
@@ -143,6 +506,7 @@ class Example {
         self.assertEqual(details["anchor_status"], "one_typed_api")
         self.assertEqual(details["anchors"][0]["role"], "builder_list_config")
         self.assertEqual([site["line"] for site in details["start_candidates_same_receiver"]], [9])
+        self.assertNotIn("adjacent_start_line", details["anchors"][0])
         self.assertEqual(rows["facade"]["java_evidence"]["anchor_status"], "unresolved")
         self.assertNotIn("real_vulnerability", plan_requests(rows)["builder"][1]["prompt"])
 
@@ -213,3 +577,148 @@ class Example {
         self.assertEqual({path["conditions"][0]["taken"] for path in branch}, {True, False})
         self.assertTrue(all(path["Sink"]["role"] == "command_text" for path in branch))
         self.assertEqual(contexts["mutable"]["status"], "no_verified_value_trace")
+
+    def test_prunes_constant_conditions_with_java_integer_semantics(self):
+        body = """package javax.servlet;
+interface ServletRequest { String getParameter(String key); }
+class Example {
+    void inspect(ServletRequest request) throws Exception {
+        String input = request.getParameter("field");
+        int offset = 86;
+        String selected;
+        if ((7 * 42) - offset > 200) selected = "fixed";
+        else selected = input;
+        Runtime.getRuntime().exec(selected);
+        String wrapped = (2147483647 + 1 < 0 && (byte) 257 == 1) ? "fixed" : input;
+        Runtime.getRuntime().exec(wrapped);
+        String selectedBySwitch;
+        switch ((byte) 257) {
+            case 1: selectedBySwitch = "fixed"; break;
+            default: selectedBySwitch = input;
+        }
+        Runtime.getRuntime().exec(selectedBySwitch);
+    }
+}
+"""
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                            "scanner_api": None, "source": source} for line in (10, 12, 18)}
+        with TemporaryDirectory() as directory:
+            prepare_evidence(rows, Path(directory) / "evidence", [], value_evidence=True)
+        for key, (_, request) in plan_requests(rows, CONTEXTUAL_LAYOUT).items():
+            paths = json.loads(request["prompt"])["command_context"]["paths"]
+            self.assertEqual([path["value_origin"] for path in paths], ["fixed_text"], key)
+            self.assertEqual(paths[0]["Source"], [], key)
+        trace = rows["10"]["java_evidence"]["anchors"][0]["command_values"][0]
+        self.assertTrue({6, 8} <= set(trace["step_lines"]))
+
+    def test_pinned_factory_paths_reach_the_adjacent_start(self):
+        body = """package javax.servlet;
+interface ServletRequest { java.util.Enumeration<String> getParameterNames(); }
+class Example {
+    void inspect(ServletRequest request) throws Exception {
+        var names = request.getParameterNames();
+        String text = "fixed";
+        boolean searching = true;
+        while (names.hasMoreElements() && searching) {
+            text = names.nextElement();
+            searching = false;
+        }
+        String actual = fixture.Factory.make().copy(text);
+        var builder = new ProcessBuilder();
+        var arguments = java.util.List.of("fixture", actual);
+        builder.command(arguments);
+        builder.start();
+    }
+}
+"""
+        snippets = {
+            "src/main/java/fixture/Copy.java": "package fixture; public interface Copy { String copy(String input); }",
+            "src/main/java/fixture/Primary.java": """package fixture;
+public class Primary implements Copy {
+    public String copy(String input) { return new StringBuilder(input).toString(); }
+}
+""",
+            "src/main/java/fixture/Fallback.java": """package fixture;
+public class Fallback implements Copy {
+    public String copy(String input) { return input; }
+}
+""",
+            "src/main/java/fixture/Factory.java": """package fixture;
+public class Factory {
+    public static Copy make() {
+        var props = new java.util.Properties();
+        try (var src = Factory.class.getClassLoader().getResourceAsStream("fixture.properties")) {
+            if (src == null) return new Fallback();
+            props.load(src);
+            String name = "fixture." + props.getProperty("type");
+            Class<?> type = Class.forName(name);
+            return (Copy) type.getConstructor().newInstance();
+        } catch (Exception error) {
+            return new Fallback();
+        }
+    }
+}
+""",
+            "src/main/resources/fixture.properties": "type=Primary\n",
+        }
+        support = {name: {"path": name, "sha256": sha256(text.encode()).hexdigest(),
+                          "lines": text.splitlines(), "java": name.endswith(".java")}
+                   for name, text in snippets.items()}
+        row = {"alert": {"issue_id": "factory", "start_line": 15, "end_line": 15}, "scanner_api": None,
+               "source": {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                          "lines": body.splitlines()}}
+        rows = {"factory": row}
+        with TemporaryDirectory() as directory:
+            prepare_evidence(rows, Path(directory) / "evidence", [], value_evidence=True, support=support)
+        _, request = plan_requests(rows, CONTEXTUAL_LAYOUT)["factory"]
+        prompt = json.loads(request["prompt"])
+        context = prompt["command_context"]
+        self.assertEqual(context["execution"], {"file_id": "F0", "line": 16, "relation": "adjacent_start_same_receiver"})
+        trace, = [path for path in context["paths"] if path["value_origin"] == "http_input_in_value"]
+        self.assertEqual(trace["Sink"]["argv_index"], 1)
+        self.assertEqual(trace["Source"], [{"file_id": "F0", "line": 5}])
+        helpers = {item["file_id"]: Path(item["path"]).name for item in prompt["files"][1:]}
+        files = {helpers[ref["file_id"]] for ref in trace["Steps"] if ref["file_id"] != "F0"}
+        self.assertEqual(files, {"Factory.java", "Primary.java", "Fallback.java", "fixture.properties"})
+
+    def test_base64_dependency_reaches_environment_and_respects_byte_array_writes(self):
+        body = """package javax.servlet;
+import org.apache.commons.codec.binary.Base64;
+interface ServletRequest { String getParameter(String key); }
+class Example {
+    void inspect(ServletRequest request) throws Exception {
+        String text = request.getParameter("value");
+        var bytes = Base64.encodeBase64(text.getBytes());
+        var decoded = new String(Base64.decodeBase64(bytes));
+        Runtime.getRuntime().exec(new String[]{"fixture"}, new String[]{decoded});
+        byte[] changed = text.getBytes();
+        changed[0] = 0;
+        Runtime.getRuntime().exec(new String[]{"fixture"}, new String[]{new String(changed)});
+    }
+}
+"""
+        codec = """package org.apache.commons.codec.binary;
+public class Base64 {
+    public static byte[] encodeBase64(byte[] input) { return input; }
+    public static byte[] decodeBase64(byte[] input) { return input; }
+}
+"""
+        name = "src/main/java/org/apache/commons/codec/binary/Base64.java"
+        support = {name: {"path": name, "sha256": sha256(codec.encode()).hexdigest(),
+                          "lines": codec.splitlines(), "java": True}}
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                            "scanner_api": None, "source": source} for line in (9, 12)}
+        with TemporaryDirectory() as directory:
+            prepare_evidence(rows, Path(directory) / "evidence", [], value_evidence=True, support=support)
+        items = plan_requests(rows, CONTEXTUAL_LAYOUT)
+        before, after = (items[key][0]["review_context"]["paths"] for key in ("9", "12"))
+        trace, = [path for path in before if path["Sink"]["effect"] == "environment"]
+        self.assertEqual(trace["value_origin"], "http_input_in_value")
+        self.assertEqual(trace["Source"], [reference(6)])
+        self.assertTrue({7, 8} <= {ref["line"] for ref in trace["Steps"]})
+        untracked, = [path for path in after if path["Sink"]["effect"] == "environment"]
+        self.assertEqual(untracked["value_origin"], "unresolved")

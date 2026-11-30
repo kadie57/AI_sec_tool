@@ -36,7 +36,7 @@
   <article><span>Qwen · UNKNOWN</span><strong>{{ counts.counts.UNKNOWN }}</strong></article>
   <article><span>Đã thẩm định</span><strong>{{ history | length }} / {{ run.total }}</strong></article>
   {% if counts.correct is not none %}
-  <article><span>Khớp nhãn tham chiếu</span><strong>{{ counts.correct }}</strong>{% if counts.reference_count %}<small>{{ counts.reference_count }} ca có nhãn hiển thị</small>{% endif %}</article>
+  <article><span>Khớp nhãn tham chiếu</span><strong>{{ counts.correct }}{% if counts.reference_count %} / {{ counts.reference_count }}{% endif %}</strong></article>
   {% endif %}
 </div>
 
@@ -60,10 +60,12 @@
   {% if comparison %}
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Lượt chạy</th><th>LIKELY_TP</th><th>LIKELY_FP</th><th>UNKNOWN</th><th>Kết quả hợp lệ</th></tr></thead>
+      <thead><tr><th>Lượt chạy</th><th>LIKELY_TP</th><th>LIKELY_FP</th><th>UNKNOWN</th><th>Kết quả hợp lệ</th><th>Khớp nhãn tham chiếu</th></tr></thead>
       <tbody>
         {% for entry, stats in [(run, counts), (comparison, comparison_totals)] %}
-          <tr><th scope="row">{{ entry.name }}</th>{% for state in ("LIKELY_TP", "LIKELY_FP", "UNKNOWN") %}<td>{{ stats.counts[state] }}</td>{% endfor %}<td>{{ stats.answered }} / {{ entry.total }}</td></tr>
+          <tr><th scope="row">{{ entry.name }}</th>{% for state in ("LIKELY_TP", "LIKELY_FP", "UNKNOWN") %}<td>{{ stats.counts[state] }}</td>{% endfor %}<td>{{ stats.answered }} / {{ entry.total }}</td>
+            <td>{% if stats.correct is not none %}{{ stats.correct }}{% if stats.reference_count %} / {{ stats.reference_count }}{% endif %}{% else %}—{% endif %}</td>
+          </tr>
         {% endfor %}
       </tbody>
     </table>

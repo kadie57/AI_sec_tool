@@ -97,33 +97,35 @@ def target_locations(target):
     return api, operand
 
 
+def fixed_operand_check(item, cited):
+    api, operand, value = item["api"], item["path_operand"], item["java_value"]
+    directory = value.get("directory_check", {})
+    if directory.get("status") in DIRECTORY_CHECKS:
+        checks = sorted({location(ref) for ref in directory["references"] if ref["role"].endswith("_check")})
+        if checks:
+            roles = {"directory_check": checks, "file_operation": [location(api)]}
+            return operand_check(api, operand, roles, cited, basis="same_operand_directory_check")
+        return None
+    if value.get("origin") in EXTERNAL_ORIGINS:
+        return None
+    roles = decisive_roles(value["supporting_steps"])
+    if not roles and value.get("origin") in FIXED_ORIGINS and value.get("resolved_dispatch"):
+        refs = value["resolved_dispatch"]["references"]
+        targets = {location(ref) for ref in refs if ref["role"] in FACTORY_TARGETS}
+        implementations = {ref["file_id"] for ref in refs if ref["role"] == "dispatch_target_method"}
+        returns = {location(ref) for ref in refs if ref["role"] == "verified_dispatch_return"
+                   or (ref["role"] == "helper_return" and ref["file_id"] in implementations)}
+        if targets and returns:
+            roles = {"factory_target": sorted(targets), "dispatch_return": sorted(returns),
+                     "file_operation": [location(api)]}
+    if roles:
+        return operand_check(api, operand, roles, cited, basis="verified_java_value")
+    return None
+
+
 def fixed_checks(prompt, cited):
-    operands = []
-    for item in prompt.get("file_operand_evidence", []):
-        value = item["java_value"]
-        directory = value.get("directory_check", {})
-        if directory.get("status") in DIRECTORY_CHECKS:
-            checks = sorted({location(ref) for ref in directory["references"] if ref["role"].endswith("_check")})
-            if checks:
-                roles = {"directory_check": checks, "file_operation": [location(item["api"])]}
-                operands.append(operand_check(item["api"], item["path_operand"], roles, cited,
-                                              basis="same_operand_directory_check"))
-            continue
-        if value.get("origin") in EXTERNAL_ORIGINS:
-            continue
-        roles = decisive_roles(value["supporting_steps"])
-        if not roles and value.get("origin") in FIXED_ORIGINS and value.get("resolved_dispatch"):
-            refs = value["resolved_dispatch"]["references"]
-            targets = {location(ref) for ref in refs if ref["role"] in FACTORY_TARGETS}
-            implementations = {ref["file_id"] for ref in refs if ref["role"] == "dispatch_target_method"}
-            returns = {location(ref) for ref in refs if ref["role"] == "verified_dispatch_return"
-                       or (ref["role"] == "helper_return" and ref["file_id"] in implementations)}
-            if targets and returns:
-                roles = {"factory_target": sorted(targets), "dispatch_return": sorted(returns),
-                         "file_operation": [location(item["api"])]}
-        if roles:
-            operands.append(operand_check(item["api"], item["path_operand"], roles, cited, basis="verified_java_value"))
-    return operands
+    return [check for item in prompt.get("file_operand_evidence", [])
+            if (check := fixed_operand_check(item, cited))]
 
 
 def input_routes(operation):

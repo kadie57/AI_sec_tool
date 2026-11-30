@@ -24,7 +24,7 @@ final class PathLocalFlow {
     private static final String ARRAY_LIST = "java.util.ArrayList";
     private static final Set<String> API_FLOW_FACTS = Set.of(
         "http_header_enumeration", "header_availability_guard_true", "header_element_from_receiver",
-        "url_decode_from_argument_1");
+        "url_decode_from_argument_1", "verified_http_read", "http_string_slice");
     private static final String HTTP_ARRAY_ELEMENT = "http_parameter_array_element";
     private static final Set<String> HTTP_PARAMETER_FACTS = Set.of(
         "http_parameter_map", "http_parameter_values", "http_parameter_map_lookup", HTTP_ARRAY_ELEMENT,
@@ -39,7 +39,8 @@ final class PathLocalFlow {
 
     private enum Origin {
         FIXED_VALUE, CONFIGURATION_VALUE, EXTERNAL_INPUT_IN_EXPRESSION, POSSIBLE_EXTERNAL_INPUT_IN_EXPRESSION,
-        HTTP_HEADER_ENUMERATION, HTTP_PARAMETER_MAP, HTTP_PARAMETER_ARRAY, LOCAL_COLLECTION, LOCAL_OBJECT, UNKNOWN
+        HTTP_HEADER_ENUMERATION, HTTP_HEADER_NAME_ENUMERATION, HTTP_PARAMETER_MAP, HTTP_PARAMETER_ARRAY,
+        LOCAL_COLLECTION, LOCAL_OBJECT, UNKNOWN
     }
     enum CollectionOperation {
         MAP_GET("map_get_by_key"), MAP_PUT("map_put_for_key"), LIST_GET("list_get_by_index"),
@@ -53,12 +54,16 @@ final class PathLocalFlow {
     private record LocalMap(Map<String, Value> entries) {}
     private record LocalList(List<Value> entries) {}
     private record ApiSignature(String owner, String name, List<String> parameters) {}
-    private enum Propagation { HEADER_ELEMENT_FROM_RECEIVER, URL_DECODE_FROM_ARGUMENT_1, STRING_REPLACE_CHARS }
+    private enum Propagation {
+        HEADER_ELEMENT_FROM_RECEIVER, URL_DECODE_FROM_ARGUMENT_1, STRING_REPLACE_CHARS, STRING_SLICE
+    }
     private static final Map<ApiSignature, Propagation> API_SUMMARIES = Map.of(
         new ApiSignature("java.util.Enumeration", "nextElement", List.of()), Propagation.HEADER_ELEMENT_FROM_RECEIVER,
         new ApiSignature("java.net.URLDecoder", "decode", List.of(STRING, STRING)), Propagation.URL_DECODE_FROM_ARGUMENT_1,
         new ApiSignature("java.net.URLDecoder", "decode", List.of(STRING, "java.nio.charset.Charset")),
             Propagation.URL_DECODE_FROM_ARGUMENT_1,
+        new ApiSignature(STRING, "substring", List.of("int")), Propagation.STRING_SLICE,
+        new ApiSignature(STRING, "substring", List.of("int", "int")), Propagation.STRING_SLICE,
         new ApiSignature(STRING, "replace", List.of("char", "char")), Propagation.STRING_REPLACE_CHARS);
     private record Fact(String file, long first, long last, String role, boolean inHelper) {}
     private record PathForm(Tree normalized, boolean real, List<Fact> check) {
@@ -306,11 +311,13 @@ final class PathLocalFlow {
                 && facts.stream().anyMatch(item -> item.role().equals("header_availability_guard_true"));
             var ordered = facts.stream();
             boolean parameterRoute = parameterValue(value);
-            if (parameterRoute || !boundary.isEmpty() || facts.stream().anyMatch(item ->
+            boolean headerNameRoute = facts.stream().anyMatch(item -> item.role().equals("header_name_selected_assignment"));
+            if (parameterRoute || headerNameRoute || !boundary.isEmpty() || facts.stream().anyMatch(item ->
                     item.role().equals("verified_dispatch_return") || item.role().equals(URI_COMPONENT))) {
                 ordered = ordered.sorted(Comparator.comparingInt(item -> {
                     var role = item.role();
-                    if (role.startsWith("path_boundary_") || role.equals(URI_COMPONENT)) return -1;
+                    if (role.startsWith("path_boundary_") || role.equals(URI_COMPONENT)
+                            || (headerNameRoute && (role.startsWith("header_name_") || role.equals("http_header_names")))) return -1;
                     return (parameterRoute && parameterRouteFact(item)) || DISPATCH_FACTS.contains(role)
                         || role.startsWith("actual_argument_") || role.equals("helper_return") ? 0 : 1;
                 }));
@@ -403,6 +410,10 @@ final class PathLocalFlow {
         }
         if (files != null && type != null && trees.getElement(path) instanceof ExecutableElement target
                 && target.getEnclosingElement().toString().endsWith("ServletRequest")) {
+            if (method.equals("getHeaderNames") && target.getParameters().isEmpty()
+                    && type.toString().equals("java.util.Enumeration<java.lang.String>")) {
+                return requestContainer(tree, Origin.HTTP_HEADER_NAME_ENUMERATION, "http_header_names");
+            }
             if (method.equals("getParameterMap") && target.getParameters().isEmpty()
                     && type.toString().equals("java.util.Map<java.lang.String,java.lang.String[]>")) {
                 return requestContainer(tree, Origin.HTTP_PARAMETER_MAP, "http_parameter_map");
@@ -452,6 +463,11 @@ final class PathLocalFlow {
             case URL_DECODE_FROM_ARGUMENT_1 -> args.size() == 2 && externalScalar(args.get(0).origin)
                 ? propagated(call, args.get(0), args.get(0).origin, "url_decode_from_argument_1") : UNKNOWN;
             case STRING_REPLACE_CHARS -> replaceChars(call, receiver, args);
+            case STRING_SLICE -> externalScalar(receiver.origin)
+                && !(args.size() == 2 && args.get(0).literal instanceof Integer start
+                    && args.get(1).literal instanceof Integer end && end <= start)
+                ? propagated(call, receiver, Origin.POSSIBLE_EXTERNAL_INPUT_IN_EXPRESSION, "http_string_slice")
+                : UNKNOWN;
         };
     }
 
@@ -964,9 +980,8 @@ final class PathLocalFlow {
         return UNKNOWN;
     }
 
-    /** Nested writes are outside the modeled expression set. Forget bindings before proceeding. */
-    private Value read(TreePath path, Map<Element, Value> env, Controls controls) {
-        var writes = new TreeScanner<Boolean, Void>() {
+    private static boolean hasWrites(Tree expression) {
+        return Boolean.TRUE.equals(new TreeScanner<Boolean, Void>() {
             @Override public Boolean visitAssignment(AssignmentTree node, Void unused) { return true; }
             @Override public Boolean visitCompoundAssignment(CompoundAssignmentTree node, Void unused) { return true; }
             @Override public Boolean visitUnary(UnaryTree node, Void unused) {
@@ -978,8 +993,12 @@ final class PathLocalFlow {
             @Override public Boolean reduce(Boolean first, Boolean second) {
                 return Boolean.TRUE.equals(first) || Boolean.TRUE.equals(second);
             }
-        }.scan(path.getLeaf(), null);
-        if (!Boolean.TRUE.equals(writes)) return expression(path, env, controls);
+        }.scan(expression, null));
+    }
+
+    /** Nested writes are outside the modeled expression set. Forget bindings before proceeding. */
+    private Value read(TreePath path, Map<Element, Value> env, Controls controls) {
+        if (!hasWrites(path.getLeaf())) return expression(path, env, controls);
         if (returns != null) unsupported = true;
         env.clear();
         return UNKNOWN;
@@ -1074,6 +1093,104 @@ final class PathLocalFlow {
 
     private static Object switchKey(Object value) {
         return value instanceof Character character ? (int) character : value;
+    }
+
+    private static TreePath unparenthesized(TreePath path) {
+        while (path.getLeaf() instanceof ParenthesizedTree parens) path = child(path, parens.getExpression());
+        return path;
+    }
+
+    private Element enumerationReceiver(TreePath path, String name) {
+        path = unparenthesized(path);
+        if (path.getLeaf() instanceof MethodInvocationTree call && call.getArguments().isEmpty()
+                && call.getMethodSelect() instanceof MemberSelectTree member
+                && trees.getElement(path) instanceof ExecutableElement method
+                && method.getSimpleName().contentEquals(name)
+                && method.getEnclosingElement().toString().equals("java.util.Enumeration")) {
+            return pathLocal(child(child(path, member), member.getExpression()));
+        }
+        return null;
+    }
+
+    private boolean nonemptyHeaderValues(TreePath predicate, Element values) {
+        predicate = unparenthesized(predicate);
+        if (values.equals(enumerationReceiver(predicate, "hasMoreElements"))) return true;
+        if (!(predicate.getLeaf() instanceof BinaryTree and) || and.getKind() != Tree.Kind.CONDITIONAL_AND
+                || !values.equals(enumerationReceiver(child(predicate, and.getRightOperand()), "hasMoreElements"))) return false;
+        var left = unparenthesized(child(predicate, and.getLeftOperand()));
+        if (!(left.getLeaf() instanceof BinaryTree test) || test.getKind() != Tree.Kind.NOT_EQUAL_TO) return false;
+        var first = unparenthesized(child(left, test.getLeftOperand()));
+        var second = unparenthesized(child(left, test.getRightOperand()));
+        return (first.getLeaf().getKind() == Tree.Kind.NULL_LITERAL && values.equals(pathLocal(second)))
+            || (second.getLeaf().getKind() == Tree.Kind.NULL_LITERAL && values.equals(pathLocal(first)));
+    }
+
+    private boolean headerNameLoop(TreePath path, WhileLoopTree loop, Map<Element, Value> env, Controls controls) {
+        // Model the normal exit with a fixed fallback and one guarded assignment followed by break.
+        if (files == null || returns != null || !(loop.getStatement() instanceof BlockTree body)) return false;
+        var names = enumerationReceiver(child(path, loop.getCondition()), "hasMoreElements");
+        var input = env.getOrDefault(names, UNKNOWN);
+        if (input.origin != Origin.HTTP_HEADER_NAME_ENUMERATION) return false;
+        var statements = body.getStatements();
+        int size = statements.size();
+        if (size < 3 || !(statements.get(0) instanceof VariableTree name) || name.getInitializer() == null
+                || !(statements.get(size - 2) instanceof VariableTree values) || values.getInitializer() == null
+                || !(statements.get(size - 1) instanceof IfTree select) || select.getElseStatement() != null
+                || !(select.getThenStatement() instanceof BlockTree exit) || exit.getStatements().size() != 2
+                || !(exit.getStatements().get(0) instanceof ExpressionStatementTree write)
+                || !(write.getExpression() instanceof AssignmentTree assign)
+                || !(exit.getStatements().get(1) instanceof BreakTree jump) || jump.getLabel() != null) return false;
+        var block = child(path, body);
+        var namePath = child(block, name);
+        var readName = unparenthesized(child(namePath, name.getInitializer()));
+        var readType = trees.getTypeMirror(readName);
+        if (readName.getLeaf() instanceof TypeCastTree cast && readType != null && readType.toString().equals(STRING)) {
+            readName = child(readName, cast.getExpression());
+        }
+        if (!names.equals(enumerationReceiver(readName, "nextElement"))
+                || !(trees.getElement(namePath) instanceof VariableElement nameSymbol)
+                || !nameSymbol.asType().toString().equals(STRING)) return false;
+        var valuesPath = child(block, values);
+        var readValues = unparenthesized(child(valuesPath, values.getInitializer()));
+        if (!(readValues.getLeaf() instanceof MethodInvocationTree call) || call.getArguments().size() != 1
+                || !nameSymbol.equals(pathLocal(child(readValues, call.getArguments().get(0))))
+                || !(trees.getElement(readValues) instanceof ExecutableElement method)
+                || !method.getSimpleName().contentEquals("getHeaders")
+                || !"external_input_api".equals(PathEvidenceProbe.role(method.getEnclosingElement().toString(), "getHeaders"))
+                || httpRead(readValues, "getHeaders").origin != Origin.HTTP_HEADER_ENUMERATION) return false;
+        var selected = child(block, select);
+        var valuesSymbol = trees.getElement(valuesPath);
+        if (valuesSymbol == null || !nonemptyHeaderValues(child(selected, select.getCondition()), valuesSymbol)) return false;
+        var assignment = child(child(child(selected, exit), write), assign);
+        var target = pathLocal(child(assignment, assign.getVariable()));
+        var fallback = env.getOrDefault(target, UNKNOWN);
+        if (!local(target) || fallback.origin != Origin.FIXED_VALUE
+                || !nameSymbol.equals(pathLocal(child(assignment, assign.getExpression())))) return false;
+
+        var facts = new LinkedHashSet<>(controls.facts());
+        for (var statement : statements.subList(1, size - 2)) {
+            if (!(statement instanceof IfTree skip) || skip.getElseStatement() != null
+                    || hasWrites(skip.getCondition())) return false;
+            var then = skip.getThenStatement();
+            if (then instanceof BlockTree wrapper && wrapper.getStatements().size() == 1) {
+                then = wrapper.getStatements().get(0);
+            }
+            if (!(then instanceof ContinueTree next) || next.getLabel() != null) return false;
+            if (Boolean.TRUE.equals(expression(child(child(block, skip), skip.getCondition()), env, controls).literal)) {
+                return false;
+            }
+            facts.add(fact(skip.getCondition(), "header_name_loop_filter"));
+        }
+        facts.add(fact(loop.getCondition(), "header_name_loop_guard"));
+        facts.add(fact(values.getInitializer(), "header_name_values_lookup"));
+        facts.add(fact(select.getCondition(), "header_name_values_guard"));
+        facts.add(fact(jump, "header_name_loop_exit"));
+        facts.addAll(fallback.facts);
+        var result = propagated(readName.getLeaf(), input, Origin.POSSIBLE_EXTERNAL_INPUT_IN_EXPRESSION,
+                                "header_name_element").withFacts(facts);
+        env.clear();
+        env.put(target, explained(result, assign, "header_name_selected_assignment"));
+        return true;
     }
 
     private static boolean containsJump(Tree action) {
@@ -1187,6 +1304,8 @@ final class PathLocalFlow {
             return branch(path, branch, env, controls);
         } else if (tree instanceof SwitchTree branch && files != null) {
             return constantSwitch(path, branch, env, controls);
+        } else if (tree instanceof WhileLoopTree loop && headerNameLoop(path, loop, env, controls)) {
+            return true;
         } else if (tree instanceof TryTree attempt && returns == null) {
             var inside = new HashMap<>(env);
             for (var resource : attempt.getResources()) {

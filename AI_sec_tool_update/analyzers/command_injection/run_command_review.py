@@ -18,21 +18,33 @@ from common.run_io import redact, run_command, save_json
 from common.sonar_artifacts import issue_range, resolve_issue_path
 from common.source_text import mask_java
 
-from .command_support import load_support, resource_consumer_candidates, select_support, stage_support
+from .command_evidence_ids import (
+    EVIDENCE_PROFILE, EVIDENCE_PROMPT, EVIDENCE_SCHEMA, EVIDENCE_VERSION, evidence_schema, resolve_evidence,
+)
+from .command_focused_review import load_focused_run, plan_focused_reviews
+from .command_path_review import add_citation_guidance, validate_paths, verified_child_uses
+from .command_replay import classification_outcome, replay_reviews
+from .command_retry import load_saved_run, retry_saved_reviews
+from .command_support import (
+    ENV_NAME, SCRIPT_PATH, bind_child_environment, load_support, one_token_resource, resource_consumer_candidates,
+    select_support, stage_factory_properties, stage_support,
+)
 
 
 RULES = frozenset({"findsecbugs:COMMAND_INJECTION", "findbugs:COMMAND_INJECTION"})
-VERSION = "command-evidence-v2"
+VERSION = "command-evidence-v9"
 PROBE = Path(__file__).with_name("CommandEvidenceProbe.java")
 VALUE_PROBE = PROBE.with_name("CommandValueEvidence.java")
 LOCAL_FLOW = PROBE.with_name("CommandLocalFlow.java")
+FACTORY_PROBE = PROBE.parents[1] / "path_traversal/evidence/PathFactoryDispatch.java"
 CONTEXTUAL_LAYOUT = "iris-contextual"
 MAX_VALUE_PATHS = 24
 COMMAND_API = re.compile(r"(?:This usage of |This API \()([\w/$]+)\.([\w$<>]+)\(([^()]*)\)")
 PARAMETER = re.compile(r"(\[*)L([\w/$]+);")
-SCHEMA_ORDER = ("explanation", "citations", "verdict")
+SCHEMA_ORDER = ("explanation", "citations", "path_ids", "verdict")
+RESPONSE_PROPERTIES = {**SCHEMA["properties"], "path_ids": {"type": "array", "items": {"type": "string"}}}
 SINGLE_LINE_SCHEMA = {**SCHEMA, "required": list(SCHEMA_ORDER),
-                      "properties": {field: SCHEMA["properties"][field] for field in SCHEMA_ORDER}}
+                      "properties": {field: RESPONSE_PROPERTIES[field] for field in SCHEMA_ORDER}}
 COMMAND_SCHEMA = {**SINGLE_LINE_SCHEMA, "properties": {**SINGLE_LINE_SCHEMA["properties"],
                   "citations": {**SCHEMA["properties"]["citations"], "minItems": 2}}}
 PROMPT = """Thẩm định cảnh báo Command Injection (CWE-78) trên mã Java để hỗ trợ sửa mã.
@@ -50,13 +62,22 @@ mã nguồn cung cấp bằng chứng cho hành vi đó.
 Chọn LIKELY_TP khi bằng chứng cho thấy đầu vào có thể điều khiển chương trình hoặc
 cú pháp lệnh tại điểm thực thi. Chọn LIKELY_FP khi có căn cứ cho thấy đầu vào không
 ảnh hưởng được cách thực thi tại điểm đó. Chọn UNKNOWN nếu cần xác minh thêm.
-Nếu có command_context, phân biệt đường giá trị đã lần được, điều kiện nhánh và
-ứng viên. Xem giá trị hằng qua helper và phép ghi đè tại lần sử dụng thực tế.
+Nếu có command_context, dùng path_ids để chọn các đường thực sự hỗ trợ kết luận.
+Đọc điều kiện nhánh, giá trị hằng từ helper và phép ghi đè. Với LIKELY_TP, chọn
+đường HTTP tới vai trò program_selection, interpreter_text hoặc environment.
+Dữ liệu chỉ tới đối số thông thường cần thêm bằng chứng về tác động thực thi.
+Với LIKELY_FP, kiểm tra các đường liên quan đến lời gọi và các nhánh còn khả thi.
+Chọn UNKNOWN nếu đường ảnh hưởng đến tiến trình còn thiếu hoặc trái với kết luận.
+Khi có command_context và nhãn dứt khoát, điền path_ids. Với UNKNOWN hoặc khi
+thiếu command_context, có thể trả path_ids rỗng.
+Ưu tiên kiểm tra citation_guidance của đường đã chọn. fixed_list_selection chỉ ra
+dòng thêm giá trị được giữ lại, dòng sửa danh sách và dòng đọc phần tử cuối cùng.
 Một đường vào môi trường cần thêm bằng chứng về cách chương trình con dùng giá trị.
 Đối chiếu quan hệ trong resource_candidates với cách chương trình con thực sự
-dùng giá trị. Nếu dựa vào đường môi trường, dẫn dòng sử dụng giá trị ở tệp đó.
+dùng giá trị. Nếu dựa vào đường môi trường, dẫn dòng gán giá trị vào đối số
+môi trường và dòng sử dụng giá trị ở tệp chương trình con.
 Kiểm tra consumer_candidates theo mã của tệp trước khi dùng làm trích dẫn.
-Chỉ trả JSON theo thứ tự explanation, citations, verdict. Giải thích ngắn bằng tiếng Việt.
+Chỉ trả JSON theo thứ tự explanation, citations, path_ids, verdict. Giải thích ngắn bằng tiếng Việt.
 Dùng file_id và số dòng gốc. Dẫn một dòng trong vùng cảnh báo trước, sau đó dẫn
 ít nhất một dòng khác cho thấy chính giá trị đi vào đối số đang xét được tạo, gán,
 kiểm tra hoặc chuyển tiếp ra sao. Mỗi dòng chỉ dẫn một lần. Nếu các dòng chỉ xác
@@ -125,12 +146,20 @@ def parse_sites(output, line_count, support=None):
     def references(field):
         return [reference(token) for token in field.split(",")] if field else []
     header, *rows = output.splitlines()
-    status, count = header.split("\t")
+    status, _, count = header.partition("\t")
     if status != "STATUS" or not count.isdecimal():
         raise ValueError("Định dạng trạng thái của bộ phân tích Java không hợp lệ.")
     sites = []
     for row in rows:
         fields = row.split("\t")
+        if fields[0] == "LAUNCH":
+            _, coordinate = fields
+            line = int(coordinate)
+            if (not sites or not sites[-1]["role"].endswith("_config")
+                    or not sites[-1]["end_line"] <= line <= sites[-1]["scope"][1]):
+                raise ValueError("Vị trí start không khớp cấu hình ProcessBuilder.")
+            sites[-1]["adjacent_start_line"] = line
+            continue
         if fields[0] == "STEP":
             _, role, line, index = fields
             line, index = int(line), int(index)
@@ -152,7 +181,8 @@ def parse_sites(output, line_count, support=None):
         if fields[0] == "VALUE":
             if not sites:
                 raise ValueError("Thiếu API tương ứng với bằng chứng về giá trị lệnh.")
-            _, role, index, slot, origin, argument, source_lines, step_lines, branch_lines = fields
+            (_, role, index, slot, origin, argument, source_lines, step_lines, branch_lines, effect, resource_names,
+             environment_control, child_programs, transforms) = fields
             index, slot = int(index), int(slot)
             file, argument = reference(argument)
             sources, steps = references(source_lines), references(step_lines)
@@ -175,14 +205,30 @@ def parse_sites(output, line_count, support=None):
                 expected_role = {1: "environment", 2: "working_directory" if slot == -1 else None}.get(index)
             else:
                 expected_role = None
-            if (origin not in {"fixed_text", "http_input_in_value", "unresolved"}
+            resources = resource_names.split(",") if resource_names else []
+            programs = child_programs.split(",") if child_programs else []
+            if (origin not in {"fixed_text", "http_input_in_value", "unresolved", "pinned_program", "process_configuration"}
                     or bool(sources) != (origin == "http_input_in_value") or bool(steps) != (origin != "unresolved")
+                    or bool(resources) != (origin == "pinned_program")
+                    or (resources and role not in {"command_text", "executable"})
+                    or any(name not in support or not SCRIPT_PATH.fullmatch(name) for name in (*resources, *programs))
+                    or (site["role"] == "runtime_string_exec" and
+                        any(not one_token_resource(support[name].get("launch_path")) for name in programs))
+                    or bool(environment_control) != bool(programs)
+                    or (environment_control and (role != "environment" or slot != 0 or origin != "http_input_in_value"
+                                                 or not re.fullmatch(rf"(?:\*|{ENV_NAME})", environment_control)))
+                    or (transforms and not environment_control)
+                    or (origin == "process_configuration" and role != "working_directory")
                     or not -1 <= slot < 8 or role != expected_role or not set(sources) <= set(steps)
                     or file != "F0" or not begin <= argument <= end
                     or any(not begin <= branch["line"] <= end for branch in branches)
                     or site["role"] in {"http_input", "builder_start"}):
                 raise ValueError("Bằng chứng về giá trị lệnh không khớp vị trí API Java.")
-            value = {"role": role, "operand_index": index, "argv_index": slot if index == 0 and slot >= 0 else None,
+            allowed_effects = {"argument": {"argument", "interpreter_text"}, "executable": {"program_selection"},
+                               "command_text": {"command_text", "program_selection", "interpreter_text"}}
+            if effect not in allowed_effects.get(role, {role}):
+                raise ValueError("Vai trò thực thi không khớp đối số đã phân tích.")
+            value = {"role": role, "effect": effect, "operand_index": index, "argv_index": slot if index == 0 and slot >= 0 else None,
                      "origin": origin, "argument_line": argument,
                      "source_lines": [n for name, n in sources if name == "F0"],
                      "step_lines": [n for name, n in steps if name == "F0"]}
@@ -190,6 +236,24 @@ def parse_sites(output, line_count, support=None):
                 value["environment_index"] = slot
             if branches:
                 value["conditions"] = branches
+            if resources:
+                value["program_resources"] = resources
+            if environment_control:
+                value["environment_control"] = environment_control
+                value["child_programs"] = programs
+                if site["role"] == "runtime_string_exec":
+                    value["environment_launch"] = "runtime_string_first_token"
+                transformations = []
+                for transform in transforms.split(",") if transforms else ():
+                    kind, point = transform.split(":", 1)
+                    name, number = reference(point)
+                    if (kind not in {"string_to_bytes", "base64_encode", "base64_decode", "bytes_to_string",
+                                     "query_value_slice", "url_decode"}
+                            or (name, number) not in steps):
+                        raise ValueError("Bước biến đổi môi trường nằm ngoài đường giá trị đã xác minh.")
+                    transformations.append({"kind": kind, "path": name, "line": number})
+                if transformations:
+                    value["environment_transformations"] = transformations
             for label, refs in (("support_sources", sources), ("support_steps", steps)):
                 if external := [{"path": name, "line": n} for name, n in refs if name != "F0"]:
                     value[label] = external
@@ -244,8 +308,14 @@ def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=N
         classes.mkdir()
         sources.mkdir()
         helper_paths = stage_support(support, sources)
-        run_command(["javac", "-J-Xmx384m", "--release", "17", "-proc:none", "-d", str(classes),
-                     str(PROBE), str(VALUE_PROBE), str(LOCAL_FLOW)],
+        properties = stage / "factory-properties.tsv"
+        stage_factory_properties(support, properties)
+        resources = stage / "pinned-resources.txt"
+        resources.write_text("".join(f"{name}\t{int(one_token_resource(file.get('launch_path')))}\n"
+                                     for name, file in support.items() if SCRIPT_PATH.fullmatch(name) and file["lines"]),
+                             encoding="utf-8")
+        run_command(["javac", "-J-Xmx384m", "-J-XX:-UsePerfData", "--release", "17", "-proc:none", "-d", str(classes),
+                     str(PROBE), str(VALUE_PROBE), str(LOCAL_FLOW), str(FACTORY_PROBE)],
                     output / "javac.log", 60, cwd=stage)
         jars = os.pathsep.join(entry["path"] for entry in classpath) or str(sources)
         for index, row in enumerate(rows.values(), 1):
@@ -254,12 +324,16 @@ def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=N
             if name not in cache:
                 snapshot = stage / Path(name).name
                 snapshot.write_text("\n".join(source["lines"]) + "\n", encoding="utf-8")
-                trace = run_command(["java", "-Xmx384m", f"-Dcommand.valueEvidence={str(value_evidence).lower()}",
+                trace = run_command(["java", "-Xmx384m", "-XX:-UsePerfData",
+                                     f"-Dcommand.valueEvidence={str(value_evidence).lower()}",
                                      "-cp", str(classes), "CommandEvidenceProbe", str(snapshot),
-                                     jars, str(sources), *helper_paths], output / f"java-{index:04d}.log", 60, cwd=stage)
+                                     jars, str(sources), str(properties), str(resources), *helper_paths],
+                                    output / f"java-{index:04d}.log", 60, cwd=stage)
                 cache[name] = parse_sites(trace, len(source["lines"]), support)
             errors, sites = cache[name]
             java = row["java_evidence"] = select_evidence(row, sites, errors)
+            if value_evidence:
+                java["environment_analysis"] = "pinned_child_v1"
             if len(java["anchors"]) == 1:
                 helpers, links = select_support(java["anchors"][0], support)
                 if helpers:
@@ -294,6 +368,12 @@ def contextual_evidence(java, helpers=(), resource_links=()):
     anchor, = anchors
     scope = "process_builder_configuration" if anchor["role"].endswith("_config") else "execution_argument"
     file_ids = {source["path"]: source["file_id"] for source in helpers}
+    by_id = {helper["file_id"]: helper for helper in helpers}
+    resources = [
+        {"reference": {"file_id": file_ids[name], "line": line}, "resource_file_id": file_ids[resource],
+         "consumer_candidates": resource_consumer_candidates(by_id[file_ids[resource]])}
+        for name, line, resource in resource_links
+    ]
 
     def references(local, external):
         return [{"file_id": "F0", "line": n} for n in local] + [
@@ -308,11 +388,27 @@ def contextual_evidence(java, helpers=(), resource_links=()):
             "Source": sources,
             "Steps": [ref for ref in steps if ref not in sources],
             "Sink": {"file_id": "F0", "line": anchor["line"], "argument_line": value["argument_line"], "role": value["role"],
-                     "operand_index": value.get("operand_index", 0), "argv_index": value["argv_index"]},
+                     "operand_index": value.get("operand_index", 0), "argv_index": value["argv_index"],
+                     "effect": value.get("effect", value["role"])},
             "value_origin": value["origin"],
         }
         if "environment_index" in value:
             path["Sink"]["environment_index"] = value["environment_index"]
+        if value.get("program_resources"):
+            path["program_resource_ids"] = [file_ids[name] for name in value["program_resources"]]
+        if value.get("environment_control"):
+            programs = {file_ids[name] for name in value["child_programs"]}
+            path["child_environment_uses"] = bind_child_environment(value["environment_control"], programs,
+                                                                    resources, by_id)
+            path["environment_control"] = ("entire_entry" if value["environment_control"] == "*"
+                                           else {"fixed_name": value["environment_control"]})
+            if value.get("environment_launch"):
+                path["environment_launch"] = value["environment_launch"]
+            if value.get("environment_transformations"):
+                path["environment_transformations"] = [
+                    {"kind": ref["kind"], "file_id": "F0" if ref["path"] == "F0" else file_ids[ref["path"]],
+                     "line": ref["line"]} for ref in value["environment_transformations"]
+                ]
         key = serial(path)
         _, alternatives = grouped.setdefault(key, (path, []))
         alternatives.append(frozenset((condition["line"], condition.get("column", 1), condition["taken"])
@@ -327,8 +423,10 @@ def contextual_evidence(java, helpers=(), resource_links=()):
         paths.append(path)
     omitted = max(0, len(paths) - MAX_VALUE_PATHS)
     if omitted:
-        paths = sorted(paths, key=lambda path: {"http_input_in_value": 0, "unresolved": 1, "fixed_text": 2}[path["value_origin"]])
+        paths = sorted(paths, key=lambda path: {"http_input_in_value": 0, "unresolved": 1}.get(path["value_origin"], 2))
         paths = paths[:MAX_VALUE_PATHS]
+    for index, path in enumerate(paths, 1):
+        path["path_id"] = f"P{index}"
     result = {
         "scope": scope,
         "status": "local_value_evidence" if any(p["value_origin"] != "unresolved" for p in paths)
@@ -340,12 +438,19 @@ def contextual_evidence(java, helpers=(), resource_links=()):
     }
     if omitted:
         result["omitted_value_paths"] = omitted
+    if java.get("environment_analysis"):
+        result["environment_analysis"] = java["environment_analysis"]
+    if any(path["value_origin"] == "process_configuration" for path in paths):
+        result["process_configuration_scope"] = "Property user.dir has no attributed writer in the analyzed source snapshot."
+    if any(path.get("program_resource_ids") for path in paths):
+        result["program_resource_scope"] = "Resource selection assumes the pinned classpath files are deployed."
+    start_line = anchor.get("adjacent_start_line")
+    if start_line is not None and any(site["line"] == start_line for site in java.get("start_candidates_same_receiver", [])):
+        result["execution"] = {"file_id": "F0", "line": start_line, "relation": "adjacent_start_same_receiver"}
     if resource_links:
-        by_path = {helper["path"]: helper for helper in helpers}
+        programs = {fid for path in paths for fid in path.get("program_resource_ids", [])}
         result["resource_candidates"] = [
-            {"reference": {"file_id": file_ids[name], "line": line}, "resource_file_id": file_ids[resource],
-             "consumer_candidates": resource_consumer_candidates(by_path[resource])}
-            for name, line, resource in resource_links
+            resource for resource in resources if not programs or resource["resource_file_id"] in programs
         ]
     return result
 
@@ -356,34 +461,15 @@ def command_schema(row):
     return COMMAND_SCHEMA
 
 
-def operand_citations(context, alert):
-    references = {"input": set(), "environment": set(), "fixed": set()}
-    for path in context["paths"]:
-        origin = path["value_origin"]
-        if origin == "unresolved":
-            continue
-        if origin == "fixed_text":
-            kind = "fixed"
-        else:
-            kind = "environment" if path["Sink"]["role"] == "environment" else "input"
-        references[kind].update(
-            (ref["file_id"], ref["line"]) for ref in (*path["Source"], *path["Steps"])
-            if ref["file_id"] != "F0" or not alert["start_line"] <= ref["line"] <= alert["end_line"]
-        )
-    resources = context.get("resource_candidates", [])
-    references["resource_files"] = {candidate["resource_file_id"] for candidate in resources}
-    references["resource_consumers"] = {(ref["file_id"], ref["line"]) for candidate in resources
-                                       for ref in candidate["consumer_candidates"]}
-    return references
-
-
-def plan_requests(rows, evidence_layout="baseline"):
+def plan_requests(rows, evidence_layout="baseline", *, show_guidance=True):
     items = {}
     for issue_id, row in rows.items():
         helpers = row.get("helpers", [])
         payload = {key: row[key] for key in ("alert", "scanner_api", "java_evidence")}
         java = payload["java_evidence"]
         context = contextual_evidence(java, helpers, row.get("resource_links", []))
+        if show_guidance:
+            add_citation_guidance(context, (row["source"], *helpers))
         if evidence_layout == CONTEXTUAL_LAYOUT:
             payload["command_context"] = context
         payload["java_evidence"] = {**java, "anchors": [{k: v for k, v in site.items()
@@ -397,30 +483,74 @@ def plan_requests(rows, evidence_layout="baseline"):
         prompt = serial(payload)
         if len(prompt) > 16000:
             raise ValueError(f"Gói bằng chứng CWE-78 vượt giới hạn độ dài: {issue_id}")
-        assessed_row = {**row, "helpers": helpers, "citation_support": operand_citations(context, row["alert"])}
+        assessed_row = {**row, "helpers": helpers, "review_context": context,
+                        "infer_path_selection": evidence_layout != CONTEXTUAL_LAYOUT}
         items[issue_id] = (assessed_row, {"model": MODEL, "options": OPTIONS, "system": PROMPT,
                             "format": command_schema(row), "prompt": prompt, "stream": False})
     return items
 
 
-def assess(result, row):
-    assessment = validate(decode_response(result), row)
-    verdict = assessment["verdict"]
-    support = row.get("citation_support")
-    if support and verdict != "UNKNOWN":
-        cited = {(ref["file_id"], ref["line"]) for ref in assessment["citations"]}
-        relevant = (support["input"] | support["environment"]) if verdict == "LIKELY_TP" else support["fixed"]
-        if relevant and not cited & relevant:
-            raise ValueError("Decisive verdict needs a citation for the traced process operand")
-        if verdict == "LIKELY_TP" and cited & support["environment"] and not cited & support["input"]:
-            consumers = support["resource_consumers"]
-            if consumers:
-                grounded = bool(cited & consumers)
-            else:
-                grounded = any(file_id in support["resource_files"] for file_id, _ in cited)
-            if not grounded:
-                raise ValueError("Environment-based verdict needs a citation for the linked process resource")
+def assess(result, row, *, archived_response=None):
+    response = decode_response(result) if archived_response is None else archived_response
+    if not isinstance(response, dict):
+        raise ValueError("Invalid JSON fields")
+    replay = archived_response is not None
+    evidence_issue = None
+    using_ids = "evidence_cards" in row
+    if using_ids:
+        submitted = response
+        response, evidence_issue = resolve_evidence(submitted, row["evidence_cards"])
+        result["evidence_selection"] = {"evidence_ids": submitted["evidence_ids"], "path_ids": response["path_ids"]}
+    elif not replay and set(response) != set(SCHEMA_ORDER):
+        raise ValueError("Invalid JSON fields")
+    standard = {key: value for key, value in response.items() if key != "path_ids"}
+    if evidence_issue:
+        standard["verdict"] = "UNKNOWN"
+    assessment = validate(standard, row, bind_warning_citation=True)
+    alert = row["alert"]
+    if assessment["verdict"] != "UNKNOWN" and not any(
+        ref["file_id"] != "F0" or not alert["start_line"] <= ref["line"] <= alert["end_line"]
+        for ref in standard["citations"]
+    ):
+        raise ValueError("Decisive verdict needs warning line and independent supporting evidence")
+    if evidence_issue:
+        validation = {"status": "insufficient", "reason": evidence_issue, "path_ids": []}
+    else:
+        validation = validate_paths(row["review_context"], alert, response,
+                                    infer_selection=(replay and not using_ids) or row["infer_path_selection"],
+                                    allowed_path_ids=row.get("allowed_path_ids"),
+                                    require_operand_citation=row.get("require_operand_citation", False))
+    if using_ids:
+        validation["selection"] = "model_supplied_evidence_ids"
+        context = row["review_context"]
+        if validation["status"] == "model_unknown" and context.get("environment_analysis"):
+            selected = set(response["path_ids"])
+            verified = [path["path_id"] for path in context["paths"]
+                        if path["path_id"] in selected and verified_child_uses(path)]
+            if verified:
+                proof = validate_paths(context, alert, {**response, "verdict": "LIKELY_TP", "path_ids": verified},
+                                       infer_selection=False, allowed_path_ids=row["allowed_path_ids"],
+                                       require_operand_citation=True)
+                if proof["reason"] == "environment_path_supported":
+                    validation["review_flag"] = {"reason": "abstained_on_verified_child_execution",
+                                                 "path_ids": proof["path_ids"]}
+    result["model_verdict"] = response["verdict"]
+    result["evidence_validation"] = validation
+    if assessment["citations"] != standard["citations"]:
+        result["warning_citation_added"] = {"origin": "sonarqube_alert", "reference": assessment["citations"][0]}
+    if validation["status"] in {"insufficient", "conflicted"}:
+        assessment = {**assessment, "verdict": "UNKNOWN",
+                      "explanation": "Cần thẩm định thêm vì bằng chứng chưa hỗ trợ kết luận của mô hình."}
     result["assessment"] = assessment
+
+
+def check_saved_assessment(result, row):
+    checked = {"ollama_response": result["ollama_response"]}
+    assess(checked, row)
+    audited = ("assessment", "warning_citation_added", "model_verdict", "evidence_validation", "evidence_selection")
+    if any(checked.get(field) != result.get(field) for field in audited):
+        raise ValueError("Kết quả không khớp phản hồi gốc của Qwen.")
+    return checked
 
 
 def load_labels(path, manifest, rows):
@@ -440,6 +570,11 @@ def score_reviews(items, results, labels):
         raise ValueError("Thiếu phản hồi Qwen trong lượt chạy.")
     cases = []
     errors = Counter()
+    evidence_status = Counter()
+    evidence_reasons = Counter()
+    model_verdicts = Counter()
+    warning_citations_added = 0
+    path_selections_restored = 0
     for issue_id, (row, request) in items.items():
         sample = Path(row["source"]["path"]).stem
         truth = labels[sample]
@@ -451,22 +586,107 @@ def score_reviews(items, results, labels):
             verdict = "ERROR"
             errors[result["error"]] += 1
         else:
-            checked = {"ollama_response": result["ollama_response"]}
-            assess(checked, row)
-            if checked["assessment"] != result["assessment"]:
-                raise ValueError("Kết quả không khớp phản hồi gốc của Qwen.")
+            checked = check_saved_assessment(result, row)
             verdict = checked["assessment"]["verdict"]
-        outcomes = {"LIKELY_TP": "TP" if truth else "FP", "LIKELY_FP": "FN" if truth else "TN"}
+            model_verdicts[checked["model_verdict"]] += 1
+            evidence_status[checked["evidence_validation"]["status"]] += 1
+            evidence_reasons[checked["evidence_validation"]["reason"]] += 1
+            warning_citations_added += "warning_citation_added" in checked
+            path_selections_restored += checked["evidence_validation"]["selection"] == "restored_from_citations"
         case = {"issue_id": issue_id, "sample": sample, "line": row["alert"]["start_line"],
                 "reference_vulnerability": truth, "verdict": verdict,
-                "outcome": outcomes.get(verdict, verdict + ("_POS" if truth else "_NEG"))}
+                "outcome": classification_outcome(verdict, truth)}
         if verdict == "ERROR":
             case["error"] = result["error"]
+        else:
+            case.update(model_verdict=checked["model_verdict"], evidence_validation=checked["evidence_validation"])
+            for field in ("warning_citation_added", "evidence_selection"):
+                if field in checked:
+                    case[field] = checked[field]
         cases.append(case)
     counts = Counter(case["outcome"] for case in cases)
     return {"model_digest": manifest["model_digest"], "samples": len(labels), "warnings": len(cases),
             "valid_responses": len(cases) - sum(errors.values()), "correct": counts["TP"] + counts["TN"],
-            "counts": dict(counts), "error_reasons": dict(errors), "cases": cases}
+            "counts": dict(counts), "error_reasons": dict(errors),
+            "model_verdicts": dict(model_verdicts), "evidence_status": dict(evidence_status),
+            "evidence_reasons": dict(evidence_reasons),
+            "warning_citations_added": warning_citations_added,
+            "path_selections_restored": path_selections_restored, "cases": cases}
+
+
+def write_summary(output, items, labels, reference_hash, anchors, **metadata):
+    report = score_reviews(items, output / "llm", labels)
+    target = output / "summary.json"
+    save_json(target, {"state": "COMPLETED", "reference_sha256": reference_hash,
+                       "anchor_status": dict(anchors), "qwen": report, **metadata})
+    print(f"Đúng nhãn OWASP: {report['correct']}/{report['warnings']}. {target}")
+
+
+def run_focused_review(previous, out, archive, labels, label_hash, timeout, *, dry_run, refreshed=None, paired=False):
+    manifest, evidence, raw, items, records = archive
+    evidence_hash = evidence["evidence_sha256"]
+    if refreshed is not None:
+        items, evidence_hash = refreshed
+    candidates = records
+    if paired:
+        previous_plan = read(previous / "review-plan.json")["cases"]
+        deferred = [entry["issue_id"] for entry in previous_plan if not entry["selected"]]
+        if len(set(deferred)) != len(deferred) or any(issue not in items or issue in records for issue in deferred):
+            raise ValueError("Danh sách ca thiếu bằng chứng của lượt cũ không khớp.")
+        candidates = {**records, **{issue: {"assessment": {"verdict": "UNKNOWN"}} for issue in deferred}}
+    selected, plan = plan_focused_reviews(items, candidates, evidence_schema, use_evidence_ids=True, compare_all=paired)
+    if not selected:
+        raise ValueError("Lượt cũ không có ca UNKNOWN đủ bằng chứng cho lượt rà soát tập trung.")
+    config = {"model": manifest["model"], "options": manifest["options"], "analysis_id": manifest["analysis_id"],
+              "version": EVIDENCE_VERSION, "prompt_sha256": digest(EVIDENCE_PROMPT),
+              "schema_sha256": digest(EVIDENCE_SCHEMA), "request_profile": EVIDENCE_PROFILE,
+              "source": str(previous), "source_evidence_sha256": evidence["evidence_sha256"],
+              "evidence_sha256": evidence_hash, "source_model_digest": manifest["model_digest"]}
+    reused = {}
+    if paired:
+        for entry in plan:
+            issue = entry["issue_id"]
+            previous_case = candidates[issue]
+            entry["previous_verdict"] = previous_case["assessment"]["verdict"]
+            entry["previously_deferred"] = issue not in records
+            if issue not in selected:
+                continue
+            row, request = selected[issue]
+            same_request = issue in records and digest(request) == digest(previous_case["request"])
+            entry["request_changed"] = not same_request
+            if same_request:
+                same = {key: previous_case[key] for key in ("issue_id", "request", "ollama_response", "elapsed_seconds")}
+                assess(same, row)
+                reused[issue] = same
+        config.update(comparison="paired", reused_responses=len(reused), fresh_requests=len(selected) - len(reused))
+    if refreshed is None:
+        out.mkdir()
+        copy = out / "evidence"
+        copy.mkdir()
+        (copy / "command_evidence.jsonl").write_bytes(raw)
+        save_json(copy / "manifest.json", evidence)
+    save_json(out / "review-plan.json", {**config, "selected": len(selected),
+                                       "deferred": len(plan) - len(selected), "cases": plan})
+    if paired:
+        print(f"So sánh {len(selected)}/{len(plan)} ca, {len(reused)} phản hồi giữ lại. {out / 'review-plan.json'}", flush=True)
+    else:
+        print(f"Chọn {len(selected)}/{len(plan)} ca UNKNOWN từ lượt cũ. {out / 'review-plan.json'}", flush=True)
+    results = out / ("dry-run" if dry_run else "llm")
+    run_requests(selected, results, timeout, config, EVIDENCE_PROMPT, evidence_schema, assess, dry_run=dry_run,
+                 expected_model_digest=manifest["model_digest"], reused_results=None if dry_run else reused)
+    if labels and not dry_run:
+        subset = {Path(row["source"]["path"]).stem: labels[Path(row["source"]["path"]).stem]
+                  for row, _ in selected.values()}
+        anchors = Counter(row["java_evidence"]["anchor_status"] for row, _ in selected.values())
+        metadata = {"source": str(previous), "selected": len(selected)}
+        if paired:
+            metadata.update(reused_responses=len(reused), fresh_requests=len(selected) - len(reused),
+                            before=dict(Counter(entry["previous_verdict"] for entry in plan)),
+                            deferred_outcomes=dict(Counter("UNKNOWN_POS" if labels[entry["sample"]] else "UNKNOWN_NEG"
+                                                           for entry in plan if not entry["selected"])))
+        else:
+            metadata["original_unknown"] = len(plan)
+        write_summary(out, selected, subset, label_hash, anchors, focused_review=metadata)
 
 
 def main():
@@ -479,57 +699,107 @@ def main():
     parser.add_argument("--benchmark-root", type=Path, help="Kho Git BenchmarkJava chứa commit trong manifest để lấy mã helper.")
     parser.add_argument("--reference", type=Path, help="Nhãn OWASP dành riêng cho bước chấm điểm.")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--dry-run", action="store_true", help="Dựng bằng chứng và yêu cầu, không gọi Qwen.")
+    parser.add_argument("--dry-run", action="store_true", help="Dựng yêu cầu hoặc xem trước lượt chạy lại, không gọi Qwen.")
+    execution = parser.add_mutually_exclusive_group()
+    execution.add_argument("--replay-from", type=Path, help="Chấm lại phản hồi đã lưu, không gọi Qwen.")
+    execution.add_argument("--retry-from", type=Path, help="Dùng yêu cầu gốc để chạy lại riêng các ca đọc quá thời gian chờ.")
+    execution.add_argument("--review-from", type=Path,
+                           help="Rà soát các ca UNKNOWN từ lượt đã lưu. Thêm --benchmark-root để dựng lại bằng chứng.")
+    execution.add_argument("--compare-from", type=Path,
+                           help="Dựng lại bằng chứng cho các ca đã rà soát và dùng lại phản hồi có yêu cầu trùng hash.")
     parser.add_argument("--evidence-layout", choices=("baseline", CONTEXTUAL_LAYOUT), default="baseline",
                         help="Đóng gói giá trị lệnh theo Source–Steps–Sink cho các ca Java xác minh được.")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout phải lớn hơn 0")
+    if args.replay_from and not args.reference:
+        parser.error("--replay-from cần --reference để đối chiếu kết quả cũ và mới")
+    if args.replay_from and args.dry_run:
+        parser.error("--replay-from đã chấm offline và không dùng cùng --dry-run")
+    if args.compare_from and not args.benchmark_root:
+        parser.error("--compare-from cần --benchmark-root để dựng lại bằng chứng trên commit đã khóa")
     collection, source_root, out = (path.resolve() for path in (args.from_run, args.source_root, args.out))
     roots = [collection, source_root]
     if args.benchmark_root:
         roots.append(args.benchmark_root.resolve())
+    if args.replay_from:
+        roots.append(args.replay_from.resolve())
+    if args.retry_from:
+        roots.append(args.retry_from.resolve())
+    review_source = args.compare_from or args.review_from
+    if review_source:
+        roots.append(review_source.resolve())
     if any(out.is_relative_to(root) for root in roots):
         raise ValueError("Lưu lượt chạy mới bên ngoài thư mục dữ liệu đầu vào.")
+    scan, rows, hashes = load_collection(collection, source_root)
+    labels, label_hash = load_labels(args.reference, scan, rows) if args.reference else ({}, None)
+    archive = None
+    if review_source:
+        previous = review_source.resolve()
+        previous_profile = read(previous / "llm/manifest.json").get("request_profile")
+        if previous_profile:
+            archive = load_focused_run(previous, rows, hashes, scan["analysis_id"], label_hash,
+                                       planner=plan_requests, schema=command_schema, check=check_saved_assessment)
+        elif not args.compare_from:
+            archive = load_saved_run(previous, rows, hashes, scan["analysis_id"], label_hash, plan_requests, VERSION)
+        else:
+            raise ValueError("--compare-from cần thư mục của một lượt rà soát tập trung đã hoàn thành.")
+        if not args.benchmark_root:
+            run_focused_review(previous, out, archive, labels, label_hash, args.timeout, dry_run=args.dry_run)
+            return
+    if args.retry_from:
+        items, retry = retry_saved_reviews(args.retry_from.resolve(), out, rows, hashes, scan["analysis_id"],
+                                           label_hash, args.timeout, dry_run=args.dry_run, planner=plan_requests,
+                                           schema=command_schema, assess=assess, version=VERSION)
+        if labels:
+            counts = Counter(row["java_evidence"]["anchor_status"] for row, _ in items.values())
+            write_summary(out, items, labels, label_hash, counts, retry=retry)
+        return
     frozen = read(args.classpath_plan)["support_classpath"] if args.classpath_plan else None
     classpath = java_dependencies([Path(entry["path"]) for entry in frozen] if frozen is not None else args.java_classpath)
     if frozen is not None and classpath != frozen:
         raise ValueError("Classpath Java khác các JAR đã xác minh trong plan.")
-    scan, rows, hashes = load_collection(collection, source_root)
-    labels, label_hash = load_labels(args.reference, scan, rows) if args.reference else ({}, None)
     support = load_support(args.benchmark_root, scan.get("benchmark_commit"), rows) if args.benchmark_root else {}
     out.mkdir()
-    contextual = args.evidence_layout == CONTEXTUAL_LAYOUT
-    value_evidence = contextual or bool(support)
-    evidence = prepare_evidence(rows, out / "evidence", classpath, value_evidence=value_evidence, support=support)
+    layout = CONTEXTUAL_LAYOUT if archive is not None else args.evidence_layout
+    evidence = prepare_evidence(rows, out / "evidence", classpath, value_evidence=True, support=support)
     counts = Counter(row["java_evidence"]["anchor_status"] for row in rows.values())
     config = {"model": MODEL, "options": OPTIONS, "analysis_id": scan["analysis_id"],
               "prompt_sha256": digest(PROMPT), "schema_sha256": digest(COMMAND_SCHEMA),
               "evidence_sha256": sha256(evidence.read_bytes()).hexdigest(), "version": VERSION}
     if any(command_schema(row) is SINGLE_LINE_SCHEMA for row in rows.values()):
         config["single_line_schema_sha256"] = digest(SINGLE_LINE_SCHEMA)
-    if contextual:
-        config["evidence_layout"] = args.evidence_layout
+    if layout == CONTEXTUAL_LAYOUT:
+        config["evidence_layout"] = layout
     save_json(evidence.parent / "manifest.json", {
         **config, "state": "COMPLETED", "collection": str(collection), "collection_hashes": hashes,
         "probe_sha256": sha256(PROBE.read_bytes()).hexdigest(), "classpath": classpath,
-        **({"value_probe_sha256": sha256(VALUE_PROBE.read_bytes()).hexdigest(),
-            "local_flow_sha256": sha256(LOCAL_FLOW.read_bytes()).hexdigest()} if value_evidence else {}),
+        "value_probe_sha256": sha256(VALUE_PROBE.read_bytes()).hexdigest(),
+        "local_flow_sha256": sha256(LOCAL_FLOW.read_bytes()).hexdigest(),
+        "factory_probe_sha256": sha256(FACTORY_PROBE.read_bytes()).hexdigest(),
         **({"benchmark_commit": scan["benchmark_commit"],
-            "support_hashes": {name: file["sha256"] for name, file in support.items()}} if support else {}),
+            "support_hashes": {name: file["sha256"] for name, file in support.items()},
+            "string_exec_resource_paths": {name: file["launch_path"] for name, file in support.items()
+                                           if one_token_resource(file.get("launch_path"))}} if support else {}),
         "issue_count": len(rows), "anchor_status": dict(counts),
         "scope": "Typed JVM APIs and same-scope context, with ProcessBuilder starts as candidates.",
     })
     print(f"CWE-78: {len(rows)} cảnh báo, trạng thái điểm neo {dict(counts)}.", flush=True)
+    items = plan_requests(rows, layout)
+    if archive is not None:
+        run_focused_review(previous, out, archive, labels, label_hash, args.timeout, dry_run=args.dry_run,
+                           refreshed=(items, config["evidence_sha256"]), paired=bool(args.compare_from))
+        return
+    if args.replay_from:
+        report = replay_reviews(args.replay_from.resolve(), items, labels, label_hash, config, assess)
+        save_json(out / "replay-summary.json", report)
+        print(out / "replay-summary.json")
+        return
     results = out / ("dry-run" if args.dry_run else "llm")
-    items = plan_requests(rows, args.evidence_layout)
     run_requests(items, results, args.timeout, config, PROMPT, command_schema, assess, dry_run=args.dry_run)
     if labels and not args.dry_run:
-        report = score_reviews(items, results, labels)
-        save_json(out / "summary.json", {"state": "COMPLETED", "reference_sha256": label_hash,
-                                         "anchor_status": dict(counts), "qwen": report})
-        print(f"Đúng nhãn OWASP: {report['correct']}/{report['warnings']}. {out / 'summary.json'}")
+        write_summary(out, items, labels, label_hash, counts)
 
 
 if __name__ == "__main__":

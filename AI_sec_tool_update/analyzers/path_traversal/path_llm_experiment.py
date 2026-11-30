@@ -16,8 +16,12 @@ from .evidence.path_citation_audit import (
     EXTERNAL_ORIGINS, INPUT_ROLES, VERSION as CITATION_AUDIT_VERSION,
     check_citations, citation_candidates, flow_citation_candidates, location, reference,
 )
-from .evidence.path_citation_selection import run_citation_selection
-from .evidence.path_java_explanations import verified_java_explanations
+from .evidence.path_citation_selection import (
+    complete_visible_citations, derive_fixed_explanation, review_explanation_support, run_citation_selection,
+)
+from .evidence.path_java_explanations import (
+    grounded_citation_status, input_route_explanations, verified_java_explanations,
+)
 from .path_project_flow_experiment import PROJECT_VERSIONS, VALUE_PROJECT_VERSION
 from .prepare_path_evidence import RULES, SUPPORTED_VERSIONS, VERSION
 
@@ -92,6 +96,12 @@ def include_project_evidence(payload, project):
         "nhánh và kiểm tra giới hạn thư mục trước khi kết luận. Thiếu đường đi không chứng minh "
         "cảnh báo sai. Có thể dẫn thêm dòng trong helper. Giữ yêu cầu dẫn dòng F0."
     )
+    if any(path["source"].get("semantic_status") == "qwen_source_candidate"
+           for operation in project["operations"] for path in operation["paths"]):
+        payload["project_flow_guidance"] += (
+            " Nguồn đánh dấu qwen_source_candidate là đề xuất đã đối chiếu đúng lời gọi Java."
+            " Cần xác minh riêng dữ liệu bên ngoài thực sự đi vào giá trị trả về của nguồn này."
+        )
     helpers = []
     for file in project["files"]:
         excerpt = {int(line): value for line, value in file["excerpt"].items()}
@@ -148,9 +158,12 @@ def verified_file_operands(row, *, include_helper_transfer=False):
         value = target.get("java_operand_value") or {}
         origin = value.get("origin")
         parameter_route = value.get("request_parameter_route")
+        header_name_route = value.get("request_header_name_route")
         directory = value.get("directory_check")
         transfer = helper_value_transfer(operation) if include_helper_transfer else None
-        if not value.get("steps") or not (origin in VERIFIED_OPERAND_ORIGINS or parameter_route or directory or transfer):
+        if not value.get("steps") or not (
+            origin in VERIFIED_OPERAND_ORIGINS or parameter_route or header_name_route or directory or transfer
+        ):
             continue
         file_id, call_line, operand_line = target["file_id"], target["api_line"], target["line"]
         if file_id != source["file_id"] or not all(
@@ -166,6 +179,8 @@ def verified_file_operands(row, *, include_helper_transfer=False):
         if parameter_route:
             finding = ("Trên nhánh đọc thành công phần tử tham số HTTP, Java lần được giá trị đến đúng đối số "
                        "đường dẫn tại thao tác này. Điều kiện giới hạn thư mục cần được đối chiếu riêng.")
+        elif header_name_route:
+            finding = header_name_route["finding"]
         elif origin in VERIFIED_OPERAND_ORIGINS:
             finding = ("Trên các nhánh được mô hình hóa, Java xác minh rằng đối số đường dẫn tại đúng thao tác này "
                        f"được xác định hoàn toàn bởi {VERIFIED_OPERAND_ORIGINS[origin]}.")
@@ -184,6 +199,7 @@ def verified_file_operands(row, *, include_helper_transfer=False):
                 "supporting_steps": value["steps"],
                 **({"helper_value_transfer": transfer} if transfer else {}),
                 **({"request_parameter_route": parameter_route} if parameter_route else {}),
+                **({"request_header_name_route": header_name_route} if header_name_route else {}),
                 **({"directory_check": directory} if directory else {}),
                 **({"resolved_dispatch": value["resolved_dispatch"]} if "resolved_dispatch" in value else {}),
                 **branch_scope,
@@ -339,8 +355,21 @@ def retry_saved_reviews(evidence, results, output, collection, reference, timeou
     print(json.dumps(result["qwen"], ensure_ascii=False), flush=True)
 
 
-def audit_citations(evidence, results):
+def audit_citations(evidence, results, *, collection=None, reference_labels=None, support_explanations=False):
     manifest, config, items, records = load_saved_reviews(evidence, results)
+    completion = collection is not None and reference_labels is not None
+    if support_explanations and not completion:
+        raise ValueError("Cần cảnh báo và nhãn tham chiếu của lượt gốc để đối chiếu dẫn chứng.")
+    counts_after = Counter()
+    review_reasons = Counter()
+    all_review_reasons = Counter()
+    derived_count = 0
+    labels_before = labels_after = verdicts_changed = 0
+    if completion:
+        _, labels, reference_hash = scoring_inputs(evidence, collection, reference_labels, config["analysis_id"])
+        saved_summary = results.parent / "summary.json"
+        if saved_summary.is_file() and read(saved_summary).get("reference_sha256", reference_hash) != reference_hash:
+            raise ValueError("Nhãn tham chiếu khác bản đã dùng để chấm lượt gốc.")
     cases = []
     for issue_id, (row, request) in items.items():
         archived, result = records[issue_id]
@@ -348,9 +377,45 @@ def audit_citations(evidence, results):
                 "alert": row["alert"], "request_sha256": archived["request_sha256"]}
         if result is None or "error" in result:
             case["status"] = "REVIEW_NOT_AVAILABLE"
+            if support_explanations:
+                case["support_review"] = {"status": "EVIDENCE_GAP", "reason": "Thiếu phản hồi hợp lệ đã lưu."}
         else:
             response = verify_saved_assessment(result, row)
-            case.update(model_verdict=response["verdict"], **check_citations(json.loads(request["prompt"]), response))
+            payload = json.loads(request["prompt"])
+            case.update(model_verdict=response["verdict"], **check_citations(payload, response))
+            if completion:
+                expected = "LIKELY_TP" if labels[case["sample"]] else "LIKELY_FP"
+                supplemented = response
+                limit = request["format"]["properties"]["citations"]["maxItems"]
+                if support_explanations:
+                    additions, status, reason = review_explanation_support(row, payload, response, case, limit)
+                    if status:
+                        case["support_review"] = {"status": status, "reason": reason}
+                        if derived := derive_fixed_explanation(row, payload, response):
+                            case["derived_explanation"] = derived
+                            derived_count += 1
+                else:
+                    additions = complete_visible_citations(payload, response, case, limit)
+                if additions:
+                    supplemented = {
+                        **response, "citations": [*response["citations"], *(entry["reference"] for entry in additions)],
+                    }
+                    after = check_citations(payload, supplemented)
+                    case["citation_completion"] = {
+                        "status": after["status"], "added": additions,
+                        "citations_with_supplements": supplemented["citations"], "operands": after["operands"],
+                        "original_explanation": response["explanation"],
+                    }
+                labels_before += response["verdict"] == expected
+                labels_after += supplemented["verdict"] == expected
+                verdicts_changed += response["verdict"] != supplemented["verdict"]
+        if completion:
+            final_status = case.get("citation_completion", case)["status"]
+            counts_after[final_status] += 1
+            if support_explanations and (review := case.get("support_review")):
+                all_review_reasons[review["status"]] += 1
+                if final_status != "CITED":
+                    review_reasons[review["status"]] += 1
         cases.append(case)
 
     return {
@@ -364,8 +429,52 @@ def audit_citations(evidence, results):
             verdict: dict(Counter(case["status"] for case in cases if case.get("model_verdict") == verdict))
             for verdict in ("LIKELY_TP", "LIKELY_FP", "UNKNOWN")
         },
+        **({"citation_completion": {
+            "reference_sha256": reference_hash, "counts_after": dict(counts_after),
+            "warnings": len(cases), "labels_correct_before": labels_before,
+            "labels_correct_after": labels_after, "verdicts_changed": verdicts_changed,
+            **({"remaining_by_reason": dict(review_reasons), "explanation_review_by_reason": dict(all_review_reasons)}
+               if support_explanations else {}),
+        }} if completion else {}),
+        **({"derived_explanations": {"cited": derived_count, "scope": "separate_verified_java_explanation"}}
+           if support_explanations else {}),
         "cases": cases,
     }
+
+
+def compare_citation_audits(report, earlier):
+    """Compare reports only when every archived request and scoring input agrees."""
+    before, after = earlier["citation_completion"], report["citation_completion"]
+    keys = ("version", "evidence_sha256", "model_digest", "counts", "counts_by_verdict")
+    if (any(earlier[key] != report[key] for key in keys)
+            or before["reference_sha256"] != after["reference_sha256"]
+            or before["warnings"] != after["warnings"]
+            or before["labels_correct_after"] != after["labels_correct_before"]
+            or before["verdicts_changed"] or after["verdicts_changed"]):
+        raise ValueError("Báo cáo trước và sau phải dùng cùng lượt, tiêu chí audit và nhãn tham chiếu.")
+    originals = {case["issue_id"]: case for case in earlier["cases"]}
+    if len(originals) != len(earlier["cases"]) or originals.keys() != {case["issue_id"] for case in report["cases"]}:
+        raise ValueError("Hai báo cáo audit không có cùng cảnh báo.")
+    newly_cited, no_longer_cited, previous_missing = [], [], []
+    for case in report["cases"]:
+        previous = originals[case["issue_id"]]
+        if any(previous.get(key) != case.get(key) for key in ("request_sha256", "model_verdict", "status")):
+            raise ValueError("Phản hồi hoặc kết quả audit gốc đã thay đổi.")
+        current_status = case.get("citation_completion", case)["status"]
+        previous_status = previous.get("citation_completion", previous)["status"]
+        identity = {"issue_id": case["issue_id"], "sample": case["sample"]}
+        if current_status == "CITED" and previous_status != "CITED":
+            newly_cited.append(identity)
+        elif previous_status == "CITED" and current_status != "CITED":
+            no_longer_cited.append(identity)
+        if previous_status != "CITED":
+            review = case.get("support_review") or {"status": "VISIBLE_SUPPORT_SELECTED",
+                                                   "reason": "Chọn được chuỗi từ các dòng trong gói gốc."}
+            previous_missing.append({**identity, "after": current_status, "review": review})
+    return {"before": before["counts_after"], "after": after["counts_after"],
+            "newly_cited_count": len(newly_cited), "newly_cited": newly_cited,
+            "no_longer_cited": no_longer_cited, "remaining_by_reason": after["remaining_by_reason"],
+            "previous_missing": previous_missing}
 
 
 def review_citations(evidence, results, output, timeout, *, dry_run=False, missing_only=False, compact_context=False):
@@ -389,14 +498,29 @@ def explain_java_citations(evidence, results):
         if not result or "error" in result:
             case.update(status="REVIEW_NOT_AVAILABLE", model_verdict=None, verified_java_explanations=[])
         else:
-            verdict = verify_saved_assessment(result, row)["verdict"]
-            proofs = verified_java_explanations(row, json.loads(request["prompt"]), verdict)
-            status = "VERIFIED_JAVA_EXPLANATION" if proofs else "NO_SUPPORTED_JAVA_EXPLANATION"
-            case.update(status=status, model_verdict=verdict, verified_java_explanations=proofs)
+            response = verify_saved_assessment(result, row)
+            payload = json.loads(request["prompt"])
+            verdict = response["verdict"]
+            proofs = verified_java_explanations(row, payload, verdict)
+            routes = input_route_explanations(row, payload, response)
+            status = "NO_SUPPORTED_JAVA_EXPLANATION"
+            if proofs:
+                status = "VERIFIED_JAVA_EXPLANATION"
+            elif routes:
+                status = "INPUT_ROUTE_EXPLANATION"
+            original = check_citations(payload, response)
+            case.update(status=status, model_verdict=verdict, verified_java_explanations=proofs,
+                        input_route_explanations=routes, model_citation_status=original["status"],
+                        grounded_citation_status=grounded_citation_status(original, proofs + routes, verdict))
         cases.append(case)
-    return {"version": "path-java-explanations-v1", "source_review": str(results),
+    return {"version": "path-java-explanations-v2", "source_review": str(results),
             "model_digest": manifest["model_digest"], "evidence_sha256": config["evidence_sha256"],
-            "counts": dict(Counter(case["status"] for case in cases)), "cases": cases}
+            "counts": dict(Counter(case["status"] for case in cases)),
+            "citation_coverage": {
+                "model_complete": sum(case.get("model_citation_status") == "CITED" for case in cases),
+                "grounded_complete": sum(case.get("grounded_citation_status") == "CITED" for case in cases),
+            },
+            "cases": cases}
 
 
 def scoring_inputs(evidence, collection, reference, analysis_id):
@@ -506,11 +630,19 @@ def main():
     report = modes.add_parser("score")
     retry = modes.add_parser("retry", help="Chạy lại ca chưa có phản hồi hợp lệ trong một lượt mới.")
     audit = modes.add_parser("audit-citations", help="Kiểm tra dẫn chứng trong phản hồi Qwen đã lưu.")
+    audit.add_argument("--complete-visible", action="store_true",
+                       help="Bổ sung dẫn chứng rõ vai trò từ gói đã lưu rồi audit lại, không gọi Qwen.")
+    audit.add_argument("--collection", type=Path, help="Thư mục cảnh báo dùng để xác minh kết quả không đổi.")
+    audit.add_argument("--reference", type=Path, help="Nhãn tham chiếu OWASP của lượt chạy gốc.")
+    audit.add_argument("--support-explanations", action="store_true",
+                       help="Chọn chuỗi hỗ trợ lời giải thích và ghi lý do cần rà soát.")
+    audit.add_argument("--previous-audit", type=Path, help="Báo cáo bổ sung đã lưu cần đối chiếu.")
     select = modes.add_parser("review-citations", help="Chọn dẫn chứng theo vai trò cho các kết luận đã lưu.")
     select.add_argument("--missing-only", action="store_true", help="Bỏ qua ca đã đủ dẫn chứng.")
     select.add_argument("--compact-context", action="store_true",
                         help="Gửi đoạn mã quanh tọa độ bằng chứng và dòng cần đối chiếu.")
-    explain = modes.add_parser("explain-java-citations", help="Tạo giải thích từ bằng chứng Java đã lưu, không gọi Qwen.")
+    explain = modes.add_parser("explain-java-citations",
+                               help="Tạo giải thích có phạm vi từ bằng chứng Java và Joern đã lưu, không gọi Qwen.")
     for command in (review, report, retry, audit, select, explain):
         command.add_argument("evidence", type=Path)
         command.add_argument("--out", type=Path, required=True)
@@ -546,10 +678,25 @@ def main():
         status = {key: result[key] for key in ("sonarqube", "java_evidence", "qwen")}
     elif args.mode == "explain-java-citations":
         result = explain_java_citations(args.evidence, args.results)
-        status = result["counts"]
+        status = {key: result[key] for key in ("counts", "citation_coverage")}
     else:
-        result = audit_citations(args.evidence, args.results)
+        if args.complete_visible != bool(args.collection and args.reference) or (
+                not args.complete_visible and (args.collection or args.reference)):
+            parser.error("--complete-visible cần đồng thời --collection và --reference.")
+        if args.support_explanations and not args.complete_visible:
+            parser.error("--support-explanations cần --complete-visible.")
+        if args.previous_audit and not args.support_explanations:
+            parser.error("--previous-audit cần --support-explanations.")
+        result = audit_citations(args.evidence, args.results, collection=args.collection,
+                                 reference_labels=args.reference, support_explanations=args.support_explanations)
         status = {key: result[key] for key in ("counts", "counts_by_verdict")}
+        if args.complete_visible:
+            status["citation_completion"] = result["citation_completion"]
+        if args.support_explanations:
+            status["derived_explanations"] = result["derived_explanations"]
+        if args.previous_audit:
+            result["comparison"] = compare_citation_audits(result, read(args.previous_audit))
+            status["comparison"] = result["comparison"]
     with args.out.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, ensure_ascii=False, indent=2)
         stream.write("\n")

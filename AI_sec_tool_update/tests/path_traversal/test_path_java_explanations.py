@@ -1,6 +1,8 @@
 import unittest
 
-from analyzers.path_traversal.evidence.path_java_explanations import verified_java_explanations
+from analyzers.path_traversal.evidence.path_java_explanations import (
+    grounded_citation_status, input_route_explanations, verified_java_explanations,
+)
 
 
 def explain(lines, roles, *, origin="configuration_value", verdict="LIKELY_FP"):
@@ -49,3 +51,58 @@ class PathJavaExplanationTest(unittest.TestCase):
         self.assertEqual(explain(lines, [*roles, ("list_append", 2)]), [])
         self.assertEqual(explain(lines, roles, origin="unknown"), [])
         self.assertEqual(explain(lines, roles, verdict="UNKNOWN"), [])
+
+    def test_fixed_branch_reports_its_scope_without_claiming_directory_containment(self):
+        lines = ["switch (index) {", 'case 1: label = "image.txt";', "}", "file.exists();"]
+        proof, = explain(lines, [("switch_case_selected", 2)])
+        self.assertEqual(proof["kind"], "branch")
+        self.assertEqual(proof["citations"], {"branch_decision": "F0:2", "file_operation": "F0:4"})
+        self.assertIn("Trên các nhánh đã phân tích", proof["explanation"])
+        self.assertIn("Giới hạn thư mục cần được kiểm tra riêng", proof["explanation"])
+
+    def test_conditional_parameter_explanation_requires_source_read_and_actual_operation(self):
+        lines = ["String[] values = request.getParameterValues(key);", "String name = values[0];",
+                 "File file = new File(name);", "file.exists();"]
+        row = {"source": {"file_id": "F0", "lines": lines}, "helpers": []}
+        value = {"origin": "possible_external_input_in_expression", "request_parameter_route": {"scope": "modeled"},
+                 "steps": [{"file_id": "F0", "line": 1, "role": "http_parameter_values"},
+                           {"file_id": "F0", "line": 2, "role": "http_parameter_array_element"}]}
+        operation = {"target": {"file_id": "F0", "line": 3, "api_line": 4, "method": "exists",
+                                "owner": "java.io.File", "java_operand_value": value},
+                     "status": "candidate_paths", "paths": []}
+        payload = {"project_flow": {"operations": [operation]}}
+        proof, = verified_java_explanations(row, payload, "UNKNOWN")
+        self.assertEqual(proof["citations"], {"input_source": "F0:1", "branch_input_value": "F0:2",
+                                              "file_operation": "F0:4"})
+        self.assertIn("Trên nhánh đọc thành công", proof["explanation"])
+        self.assertIn("còn cần xác minh", proof["explanation"])
+        value["steps"].pop()
+        self.assertEqual(verified_java_explanations(row, payload, "UNKNOWN"), [])
+
+    def test_joern_uses_a_single_candidate_route_and_qualifies_the_claim(self):
+        row = {"source": {"file_id": "F0", "lines": [f"statement {i}" for i in range(6)]}, "helpers": []}
+
+        def ref(line):
+            return {"file_id": "F0", "line": line}
+
+        target = {**ref(5), "api_line": 6, "method": "exists", "owner": "java.io.File"}
+        paths = [{"source": ref(1), "steps": [ref(3)]}, {"source": ref(2), "steps": [ref(4)]}]
+        payload = {"project_flow": {"operations": [{"target": target, "paths": paths}]}}
+        response = {"verdict": "LIKELY_TP", "citations": [ref(1), ref(4)]}
+        proof, = input_route_explanations(row, payload, response)
+        self.assertEqual(proof["scope"], "candidate_static_route")
+        self.assertEqual(proof["citations"], {"input_source": "F0:1", "dataflow_step": "F0:3",
+                                              "file_operation": "F0:6"})
+        self.assertIn("đường đi ứng viên", proof["explanation"])
+        self.assertIn("cần được đối chiếu riêng", proof["explanation"])
+
+    def test_coverage_requires_each_fixed_operand_to_have_its_own_explanation(self):
+        base = {"file_id": "F0", "line": 4}
+        first = {"api": base, "path_operand": {**base, "position": "argument_1"}}
+        second = {"api": base, "path_operand": {**base, "position": "argument_2"}}
+        checks = [{"role": "branch_decision", "expected": [{"file_id": "F0", "line": 2}]}]
+        audit = {"operands": [{**operand, "checks": checks} for operand in (first, second)]}
+        proofs = [{**first, "citations": {"branch_decision": "F0:2"}}]
+        self.assertEqual(grounded_citation_status(audit, proofs, "LIKELY_FP"), "MISSING_DECISIVE_CITATIONS")
+        proofs.append({**second, "citations": {"branch_decision": "F0:2"}})
+        self.assertEqual(grounded_citation_status(audit, proofs, "LIKELY_FP"), "CITED")

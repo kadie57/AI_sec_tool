@@ -10,6 +10,7 @@ from common.ollama_review import VERDICTS, decode_response, digest
 
 CATEGORIES = {"CWE-89": "SQL Injection", "CWE-22": "Path Traversal", "CWE-78": "Command Injection"}
 COMMAND_STAGES = ("baseline", "iris-contextual")
+NESTED_STAGES = (*COMMAND_STAGES, "B")
 CITATION_VERSION = "path-citation-selection-v2"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 NUMBERED_LINE = re.compile(r"(F\d+):([1-9]\d*)(?: (.*))?")
@@ -40,11 +41,13 @@ def read_object(path):
 def run_info(root, name):
     parts = name.split("/")
     if (not all(RUN_NAME.fullmatch(part) for part in parts) or len(parts) > 2
-            or (len(parts) == 2 and parts[1] not in COMMAND_STAGES)):
+            or (len(parts) == 2 and parts[1] not in NESTED_STAGES)):
         return None
     directory = root.joinpath(*parts)
     if (root / parts[0]).is_symlink() or directory.is_symlink() or not directory.is_dir():
         return None
+    if len(parts) == 2 and parts[1] == "B":
+        return path_trial_info(root, parts[0], directory)
     manifest_path = artifact(directory, "llm", "manifest.json")
     manifest = read_object(manifest_path)
     citation_review = False
@@ -89,7 +92,7 @@ def list_runs(root):
     if not root.is_dir():
         return []
     names = (name for path in root.iterdir() for name in (
-        path.name, *(f"{path.name}/{stage}" for stage in COMMAND_STAGES),
+        path.name, *(f"{path.name}/{stage}" for stage in NESTED_STAGES),
     ))
     return sorted(
         (run for name in names if (run := run_info(root, name))),
@@ -100,6 +103,58 @@ def list_runs(root):
 def case_files(directory, items):
     for number, item in enumerate(items, 1):
         yield number, item, artifact(directory, f"case-{number:04d}.json")
+
+
+def path_trial_info(root, parent, directory):
+    """A Path Traversal B run stores responses only for changed requests."""
+    baseline = run_info(root, parent)
+    if not baseline or baseline["cwe"] != "CWE-22" or baseline["citation_review"]:
+        return None
+    original = baseline["manifest"]
+    report_path = artifact(directory, "comparison.json")
+    report = read_object(report_path)
+    before = read_object(artifact(baseline["directory"], "summary.json"))
+    if report_path and (not before or report.get("A") != before or not isinstance(report.get("B"), dict)):
+        return None
+    delta_path = artifact(directory, "llm-changed", "manifest.json")
+    if not delta_path and (not report or report.get("new_verdict_calls") != []):
+        return None
+
+    delta = read_object(delta_path)
+    changed = {}
+    if delta_path:
+        keys = ("analysis_id", "model_digest", "prompt_sha256", "schema_sha256", "evidence_layout", "options")
+        if (delta.get("mode") != "ollama" or not isinstance(delta.get("cases"), list)
+                or any(not original.get(key) or delta.get(key) != original[key] for key in keys)):
+            return None
+        by_id = {item["issue_id"]: item for item in original["cases"]}
+        for number, item in enumerate(delta["cases"], 1):
+            if not isinstance(item, dict) or not isinstance(item.get("issue_id"), str):
+                return None
+            key = item["issue_id"]
+            base = by_id.get(key)
+            if (not base or key in changed or item.get("alert") != base["alert"]
+                    or item.get("source") != base.get("source")
+                    or not isinstance(item.get("request_sha256"), str)):
+                return None
+            changed[key] = (number, item)
+    if report_path and sorted(changed) != report.get("new_verdict_calls"):
+        return None
+    items = [changed[item["issue_id"]][1] if item["issue_id"] in changed else item for item in original["cases"]]
+    run = {
+        **baseline, "name": f"{parent}/B", "directory": directory,
+        "reference_directory": baseline["directory"], "path_trial": True, "changed_cases": changed,
+        "manifest": {**original, **delta, "cases": items},
+        "updated": (report_path or delta_path).stat().st_mtime,
+    }
+    return {**run, "saved": sum(path is not None for _, _, path in run_case_files(run))}
+
+
+def run_case_files(run):
+    for number, item, path in case_files(run["case_directory"], run["manifest"]["cases"]):
+        if changed := run.get("changed_cases", {}).get(item["issue_id"]):
+            path = artifact(run["directory"], "llm-changed", f"case-{changed[0]:04d}.json")
+        yield number, item, path
 
 
 def matching_request(result, item):
@@ -146,20 +201,30 @@ def citation_progress(run):
 
 def reference_rows(directory, summary):
     report = read_object(artifact(directory, "cases.json"))
-    rows = [*(summary.get("cases") or []), *(summary.get("changed_cases") or []),
+    comparison = read_object(artifact(directory, "comparison.json"))
+    main_rows = summary.get("cases")
+    rows = [*(comparison.get("cases") or []), *(main_rows if isinstance(main_rows, list) else []),
+            *(summary.get("changed_cases") or []),
             *((summary.get("qwen") or {}).get("cases") or []),
             *(report.get("warnings") or [])]
-    return {row["issue_id"]: row for row in rows
-            if isinstance(row, dict) and isinstance(row.get("issue_id"), str)
-            and type(row.get("reference_vulnerability")) is bool}
+    references = {row["issue_id"]: row for row in rows
+                  if isinstance(row, dict) and isinstance(row.get("issue_id"), str)
+                  and type(row.get("reference_vulnerability")) is bool}
+    for key, row in read_object(artifact(directory, "reference-by-issue.json")).items():
+        if (isinstance(row, dict) and row.get("expected") in ("LIKELY_TP", "LIKELY_FP")
+                and isinstance(row.get("path"), str) and type(row.get("line")) is int):
+            references[key] = {**row, "reference_vulnerability": row["expected"] == "LIKELY_TP"}
+    return references
 
 
 def load_cases(run):
     directory = run["directory"]
     summary = read_object(artifact(directory, "summary.json"))
-    references = reference_rows(directory, summary)
+    if run.get("path_trial"):
+        summary = read_object(artifact(directory, "comparison.json")).get("B") or {}
+    references = reference_rows(run.get("reference_directory", directory), summary)
     cases = []
-    for number, item, path in case_files(run["case_directory"], run["manifest"]["cases"]):
+    for number, item, path in run_case_files(run):
         result = read_object(path)
         valid_request = matching_request(result, item)
         assessment = {}
@@ -176,7 +241,11 @@ def load_cases(run):
         component = alert.get("component", "")
         ref = references.get(item["issue_id"], {})
         reference = ref.get("reference_vulnerability")
-        if ref.get("request_sha256") not in (None, item.get("request_sha256")):
+        if (ref.get("request_sha256") not in (None, item.get("request_sha256"))
+                or ref.get("component", component) != component
+                or (ref.get("expected") in ("LIKELY_TP", "LIKELY_FP")
+                    and (ref.get("path") != component.split(":", 1)[-1]
+                         or ref.get("line") != alert.get("start_line")))):
             reference = None
         outcome = None
         if reference is not None and status in {"LIKELY_TP", "LIKELY_FP"}:
@@ -202,7 +271,7 @@ def totals(cases, summary):
     graded = sum(case["reference"] is not None for case in cases)
     correct = sum(case["outcome"] in {"TP", "TN"} for case in cases) if graded else None
     qwen = summary.get("qwen") or summary.get("after") or {}
-    if qwen.get("warnings", len(cases)) == len(cases) and type(qwen.get("correct")) is int:
+    if correct is None and qwen.get("warnings", len(cases)) == len(cases) and type(qwen.get("correct")) is int:
         correct = qwen["correct"]
     return {
         "counts": counts, "answered": sum(counts[v] for v in VERDICTS),

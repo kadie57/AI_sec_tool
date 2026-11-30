@@ -702,6 +702,125 @@ public interface HttpServletRequest {
         self.assertNotIn("header_availability_guard_true", {fact[-1] for fact in unrelated_facts})
 
     @unittest.skipUnless(shutil.which("javac"), "JDK 17 is needed")
+    def test_header_name_loop_preserves_only_the_guarded_name_assignment(self):
+        source = """import java.io.File;
+import java.util.Enumeration;
+import javax.servlet.http.HttpServletRequest;
+class Example {
+    void inspect(HttpServletRequest request, Enumeration<String> other) {
+        String selected = "";
+        Enumeration<String> names = request.getHeaderNames();
+        while (names.hasMoreElements()) {
+            String name = (String) names.nextElement();
+            if (name.equals("ignored")) { continue; }
+            Enumeration<String> values = request.getHeaders(name);
+            if (values != null && values.hasMoreElements()) {
+                selected = name;
+                break;
+            }
+        }
+        new File(selected).exists(); // name_flow
+        selected = "fixed";
+        new File(selected).exists(); // overwritten
+
+        String unrelated = "";
+        while (other.hasMoreElements()) {
+            String name = other.nextElement();
+            Enumeration<String> values = request.getHeaders(name);
+            if (values.hasMoreElements()) {
+                unrelated = name;
+                break;
+            }
+        }
+        new File(unrelated).exists(); // unrelated
+    }
+}
+"""
+        request = """package javax.servlet.http;
+import java.util.Enumeration;
+public interface HttpServletRequest {
+    Enumeration<String> getHeaderNames();
+    Enumeration<String> getHeaders(String name);
+}
+"""
+        files = {"Example.java": source, "javax/servlet/http/HttpServletRequest.java": request}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, graph = root / "project", root / "graph"
+            graph.mkdir()
+            for name, code in files.items():
+                path = project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(code, encoding="utf-8")
+            errors, indexed = project_sites({name: {"masked_source": code} for name, code in files.items()},
+                                            project, graph, (), value_facts=True)
+        self.assertEqual(errors, 0)
+        origins = {}
+        for line, code in enumerate(source.splitlines(), 1):
+            if "// " not in code:
+                continue
+            site, = indexed["Example.java", line, "exists"]
+            origins[code.split("// ", 1)[1]] = site.get("value_by_operand", {}).get(0) or ("unknown", [])
+        origin, facts = origins["name_flow"]
+        self.assertEqual(origin, "possible_external_input_in_expression")
+        self.assertTrue({"http_header_names", "header_name_element", "header_name_values_guard",
+                         "header_name_selected_assignment", "header_name_loop_exit"} <= {fact[-1] for fact in facts})
+        self.assertEqual(origins["overwritten"][0], "fixed_value")
+        self.assertEqual(origins["unrelated"][0], "unknown")
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK 17 is needed")
+    def test_http_with_fixed_fallback_and_typed_string_slice_reaches_exact_operand(self):
+        source = """import java.io.File;
+import javax.servlet.ServletRequest;
+class Example {
+    static String selected(String value) {
+        String mode = "AB";
+        String result;
+        switch (mode.charAt(1)) {
+            case 'A': result = "fixed"; break;
+            case 'B': result = value; break;
+            default: result = "fixed"; break;
+        }
+        return result;
+    }
+    void inspect(ServletRequest request, int offset) {
+        String path = request.getParameter("name");
+        if (path == null) path = "";
+        new File(selected(path)).exists(); // fallback
+        new File(selected(path.substring(offset))).exists(); // sliced
+        new File("report.txt".substring(offset)).exists(); // fixed_receiver
+        new File(path.substring(0, 0)).exists(); // empty_slice
+    }
+}
+"""
+        files = {"Example.java": source, "javax/servlet/ServletRequest.java": REQUEST}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, graph = root / "project", root / "graph"
+            graph.mkdir()
+            for name, content in files.items():
+                target = project / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            errors, indexed = project_sites({name: {"masked_source": code} for name, code in files.items()},
+                                            project, graph, (), value_facts=True)
+        self.assertEqual(errors, 0)
+        proofs = {}
+        for line, code in enumerate(source.splitlines(), 1):
+            if "// " not in code:
+                continue
+            site, = indexed["Example.java", line, "exists"]
+            proofs[code.split("// ", 1)[1]] = site.get("value_by_operand", {}).get(0, ("unknown", []))
+        for marker in ("fallback", "sliced"):
+            origin, facts = proofs[marker]
+            self.assertEqual(origin, "possible_external_input_in_expression")
+            self.assertTrue({"verified_http_read", "switch_case_selected", "helper_return"}
+                            <= {fact[-1] for fact in facts})
+        self.assertIn("http_string_slice", {fact[-1] for fact in proofs["sliced"][1]})
+        self.assertEqual(proofs["fixed_receiver"][0], "unknown")
+        self.assertEqual(proofs["empty_slice"][0], "unknown")
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK 17 is needed")
     def test_prunes_conflicting_flow_and_keeps_a_verified_http_operand(self):
         output = (
             "PATH_FLOW\tSOURCE\t0\t1\n"

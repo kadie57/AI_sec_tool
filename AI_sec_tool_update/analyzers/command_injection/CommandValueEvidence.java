@@ -2,7 +2,9 @@ import com.sun.source.tree.*;
 import com.sun.source.util.*;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.StringTokenizer;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 import javax.lang.model.element.*;
@@ -15,12 +17,16 @@ final class CommandValueEvidence {
     private final ToLongFunction<Tree> line;
     private final CommandLocalFlow flow;
     private final java.util.Map<java.net.URI, String> sourceNames;
+    private final Set<String> stringResources;
 
-    CommandValueEvidence(Trees trees, ToLongFunction<Tree> line, java.util.Map<java.net.URI, String> sourceNames) {
+    CommandValueEvidence(Trees trees, ToLongFunction<Tree> line, java.util.Map<java.net.URI, String> sourceNames,
+                         PathFactoryDispatch factory, Set<String> pinnedResources, Set<String> stringResources,
+                         boolean directoryReadOnlyInSnapshot) {
         this.trees = trees;
         this.line = line;
         this.sourceNames = sourceNames;
-        this.flow = new CommandLocalFlow(trees, sourceNames.keySet());
+        this.stringResources = stringResources;
+        this.flow = new CommandLocalFlow(trees, sourceNames.keySet(), factory, pinnedResources, directoryReadOnlyInSnapshot);
     }
 
     private static TreePath unwrap(TreePath path) {
@@ -119,15 +125,77 @@ final class CommandValueEvidence {
                           unit.getLineMap().getLineNumber(end - 1));
     }
 
-    private String record(int index, int slot, String kind, CommandLocalFlow.Operand operand, String conditions) {
+    private String transformation(TreePath path) {
+        if (!(trees.getElement(path) instanceof ExecutableElement method)) return "";
+        String owner = method.getEnclosingElement().toString();
+        String name = method.getSimpleName().toString();
+        if (path.getLeaf() instanceof MethodInvocationTree && owner.equals("org.apache.commons.codec.binary.Base64")) {
+            if (name.equals("encodeBase64")) return "base64_encode";
+            if (name.equals("decodeBase64")) return "base64_decode";
+        }
+        if (owner.equals("java.lang.String")) {
+            if (path.getLeaf() instanceof MethodInvocationTree && name.equals("getBytes")) return "string_to_bytes";
+            if (path.getLeaf() instanceof MethodInvocationTree && name.equals("substring")) return "query_value_slice";
+            if (path.getLeaf() instanceof NewClassTree && method.getParameters().size() == 1
+                    && method.getParameters().get(0).asType().toString().equals("byte[]")) return "bytes_to_string";
+        }
+        if (path.getLeaf() instanceof MethodInvocationTree && owner.equals("java.net.URLDecoder") && name.equals("decode")) {
+            return "url_decode";
+        }
+        return "";
+    }
+
+    private String record(int index, int slot, String kind, String effect, CommandLocalFlow.Operand operand,
+                          String conditions, Set<String> childPrograms) {
         var value = operand.value();
+        var resources = index == 0 && (slot <= 0) ? flow.programResources(value) : Set.<String>of();
         String origin = flow.inputText(value) ? "http_input_in_value"
-            : flow.fixedText(value) ? "fixed_text" : "unresolved";
+            : flow.fixedText(value) ? "fixed_text"
+            : index == 2 && flow.processDirectory(value) ? "process_configuration"
+            : resources.isEmpty() ? "unresolved" : "pinned_program";
         String source = coordinate(operand.expression());
         String sources = origin.equals("unresolved") ? "" : coordinates(value.sources());
         String steps = origin.equals("unresolved") ? "" : coordinates(value.steps());
+        if (!origin.equals("unresolved") && !value.externalSteps().isEmpty()) {
+            String external = value.externalSteps().stream().map(ref -> ref.file() + "@" + ref.line())
+                .distinct().collect(Collectors.joining(","));
+            if (!steps.isEmpty()) steps += ",";
+            steps += external;
+        }
+        String control = childPrograms.isEmpty() || index != 1 ? "" : flow.environmentControl(value);
+        String transformations = control.isEmpty() ? "" : value.steps().stream()
+            .map(path -> {
+                String role = transformation(path), location = coordinate(path);
+                return role.isEmpty() || location.isEmpty() ? "" : role + ":" + location;
+            }).filter(ref -> !ref.isEmpty()).distinct().collect(Collectors.joining(","));
         return String.join("\t", "VALUE", kind, Integer.toString(index), Integer.toString(slot),
-                           origin, source, sources, steps, conditions);
+                           origin, source, sources, steps, conditions, effect, String.join(",", resources),
+                           control, control.isEmpty() ? "" : String.join(",", childPrograms), transformations);
+    }
+
+    private boolean interpreter(Object executable, Object option) {
+        if (!(executable instanceof String program) || !(option instanceof String flag)) return false;
+        String normalized = program.toLowerCase(Locale.ROOT);
+        if (Set.of("cmd", "cmd.exe").contains(normalized)) return flag.equalsIgnoreCase("/c");
+        return Set.of("sh", "bash", "dash", "ksh", "zsh", "/bin/sh", "/bin/bash", "/usr/bin/sh").contains(program)
+            && flag.equals("-c");
+    }
+
+    private String effect(String kind, int slot, List<CommandLocalFlow.Operand> slots) {
+        if (kind.equals("executable")) return "program_selection";
+        if (kind.equals("argument") && slot == 2 && interpreter(slots.get(0).value().data(), slots.get(1).value().data())) {
+            return "interpreter_text";
+        }
+        if (kind.equals("command_text")) {
+            String prefix = flow.inputPrefix(slots.get(slot).value());
+            if (prefix != null) {
+                var tokens = new StringTokenizer(prefix);
+                if (!tokens.hasMoreTokens()) return "program_selection";
+                if (tokens.countTokens() == 2 && " \t\n\r\f".indexOf(prefix.charAt(prefix.length() - 1)) >= 0
+                        && interpreter(tokens.nextToken(), tokens.nextToken())) return "interpreter_text";
+            }
+        }
+        return kind;
     }
 
     void report(TreePath call, TreePath scope, String role, List<? extends ExpressionTree> arguments) {
@@ -140,6 +208,14 @@ final class CommandValueEvidence {
         }
         var records = new LinkedHashSet<String>();
         for (var alternative : flow.arguments(call, scope, arguments, runtime, string, role.equals("builder_vector_config"))) {
+            var command = alternative.operands().get(0);
+            // Bind only the executable and sole environment entry from the same alternative.
+            var childPrograms = runtime && !command.isEmpty() && count > 1
+                && alternative.operands().get(1).size() == 1
+                ? flow.programResources(command.get(0).value()) : Set.<String>of();
+            if (string && !childPrograms.isEmpty()) {
+                childPrograms = childPrograms.stream().filter(stringResources::contains).collect(Collectors.toCollection(LinkedHashSet::new));
+            }
             String conditions = alternative.conditions().stream()
                 .map(condition -> branchCoordinate(condition.expression()) + ":" + condition.taken())
                 .collect(Collectors.joining(","));
@@ -148,7 +224,8 @@ final class CommandValueEvidence {
                 if (slots.isEmpty()) {
                     var untraced = new CommandLocalFlow.Operand(new TreePath(call, arguments.get(index)),
                                                                CommandLocalFlow.Value.unknown());
-                    records.add(record(index, -1, index == 0 ? "command_vector" : "environment", untraced, conditions));
+                    String kind = index == 0 ? "command_vector" : "environment";
+                    records.add(record(index, -1, kind, kind, untraced, conditions, Set.of()));
                     continue;
                 }
                 boolean vector = index == 0 ? !string : index == 1;
@@ -158,7 +235,14 @@ final class CommandValueEvidence {
                         case 1 -> "environment";
                         default -> "working_directory";
                     };
-                    records.add(record(index, vector ? slot : -1, kind, slots.get(slot), conditions));
+                    records.add(record(index, vector ? slot : -1, kind, effect(kind, slot, slots), slots.get(slot),
+                                       conditions, childPrograms));
+                }
+                if (slots.size() > MAX_ARGV_SLOTS) {
+                    var untraced = new CommandLocalFlow.Operand(new TreePath(call, arguments.get(index)),
+                                                               CommandLocalFlow.Value.unknown());
+                    String kind = index == 0 ? "command_vector" : "environment";
+                    records.add(record(index, -1, kind, kind, untraced, conditions, Set.of()));
                 }
             }
         }

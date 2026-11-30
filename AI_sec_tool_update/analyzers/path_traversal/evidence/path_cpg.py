@@ -44,7 +44,8 @@ HELPER_DECISIONS = {
 }
 
 
-def project_sites(files, root, graph, jars, *, value_facts=False, properties=None, collection_steps=None):
+def project_sites(files, root, graph, jars, *, value_facts=False, properties=None, collection_steps=None,
+                  source_candidates=None, library_candidates=False):
     classes, empty = graph / "classes", graph / "empty"
     classes.mkdir()
     empty.mkdir()
@@ -58,11 +59,13 @@ def project_sites(files, root, graph, jars, *, value_facts=False, properties=Non
                 if match := PROPERTY_LINE.fullmatch(line):
                     key, value = match.groups()
                     stream.write(f"{name}\t{number}\t{key}\t{value}\n")
-    run_command(["javac", "--release", "17", "-proc:none", "-d", str(classes),
+    run_command(["javac", "-J-XX:-UsePerfData", "--release", "17", "-proc:none", "-d", str(classes),
                  str(PROBE), str(LOCAL_FLOW), str(FACTORY_DISPATCH)],
                 graph / "javac.log", 60, cwd=graph)
     output = run_command([
-        "java", "-Dpath.evidence.projectSites=true", f"-Dpath.evidence.valueFacts={str(value_facts).lower()}",
+        "java", "-XX:-UsePerfData", "-Dpath.evidence.projectSites=true", f"-Dpath.evidence.valueFacts={str(value_facts).lower()}",
+        f"-Dpath.evidence.sourceCandidates={str(source_candidates is not None).lower()}",
+        f"-Dpath.evidence.libraryCandidates={str(library_candidates).lower()}",
         "-cp", str(classes), "PathEvidenceProbe", str(inputs),
         os.pathsep.join(map(str, jars)) or str(empty), str(empty), str(resource_index),
     ], graph / "java.log", 120, cwd=graph)
@@ -84,7 +87,9 @@ def project_sites(files, root, graph, jars, *, value_facts=False, properties=Non
     indexed = defaultdict(list)
     lengths = {name: len(file["masked_source"].splitlines()) for name, file in (files | properties).items()}
     for name, section in sections.items():
-        core = [line for line in section if not line.startswith(("CTOR\t", "FACT\t", "COLLECTION\t"))]
+        core = [line for line in section
+                if not line.startswith(("CTOR\t", "FACT\t", "COLLECTION\t", "SOURCE_CANDIDATE\t",
+                                        "LIBRARY_SOURCE_CANDIDATE\t"))]
         errors, found, uses = decode_sites("\n".join(core), lengths[name])
         if value_facts:
             add_probe_facts(section, found, uses, lengths)
@@ -97,9 +102,33 @@ def project_sites(files, root, graph, jars, *, value_facts=False, properties=Non
                 if not 1 <= position <= lengths[name] or role not in COLLECTION_STEP_PRIORITY:
                     raise ValueError("Java collection step differs from its source coordinates or role.")
                 collection_steps.setdefault((name, position), set()).add(role)
+        if source_candidates is not None:
+            for record in section:
+                if record.startswith(("SOURCE_CANDIDATE\t", "LIBRARY_SOURCE_CANDIDATE\t")):
+                    source_candidates.append(decode_source_candidate(record, name, lengths))
         for site in found.values():
             indexed[name, site["line"], site["method"]].append(site)
     return errors, indexed
+
+
+def decode_source_candidate(record, path, lengths):
+    (kind, owner, method, params, returns, line, end, column, *details, code) = record.split("\t")
+    line, end, column = map(int, (line, end, column))
+    if (not 1 <= line <= end <= lengths[path] or column < 1 or not base64.b64decode(code, validate=True)):
+        raise ValueError("Source candidate differs from the Java snapshot.")
+    candidate = {"path": path, "owner": owner, "method": method, "parameters": params.split(",") if params else [],
+                 "return_type": returns, "line": line, "end_line": end, "column": column, "call_code": code}
+    if kind == "LIBRARY_SOURCE_CANDIDATE":
+        contract, origin, origin_line = details
+        origin_line = int(origin_line)
+        if not 0 <= origin_line <= lengths[path]:
+            raise ValueError("Library input origin is outside the Java snapshot.")
+        return {**candidate, "library": {"contract": contract, "origin": origin, "origin_line": origin_line or None}}
+    definition, start, finish = details
+    start, finish = map(int, (start, finish))
+    if not 1 <= start <= finish <= lengths.get(definition, 0):
+        raise ValueError("Source candidate definition differs from the Java snapshot.")
+    return {**candidate, "definition": {"path": definition, "line": start, "end_line": finish}}
 
 
 def add_probe_facts(section, sites, uses, lengths):
@@ -175,21 +204,25 @@ def locate_operands(row, indexed, *, value_facts=False):
     return operands
 
 
-def write_query(graph, jars, sources, operands):
+def write_query(graph, jars, sources, operands, *, proposals=None, reuse_snapshot=False):
     def records(kind, items):
         return "".join("\t".join(map(str, (kind, i, *item))) + "\n" for i, item in enumerate(items))
 
-    (graph / "endpoints.tsv").write_text(records("source", sources) + records("sink", operands), encoding="utf-8")
+    proposed_sites = [(*endpoint, site["column"], site["owner"]) if "library" in site else endpoint
+                      for endpoint, site in (proposals or {}).items()]
+    (graph / "endpoints.tsv").write_text(records("source", sources) + records("sink", operands)
+                                        + records("proposal", proposed_sites), encoding="utf-8")
     template = Path(__file__).with_name("path_slice.sc").read_text(encoding="utf-8")
-    (graph / "slice.sc").write_text(template.replace("{SNAPSHOT_IMPORT}", snapshot_import(jars))
+    load = 'importCpg("/work/snapshot.bin", "snapshot")' if reuse_snapshot else snapshot_import(jars)
+    (graph / "slice.sc").write_text(template.replace("{SNAPSHOT_IMPORT}", load)
                                    .replace("{PATH_LIMIT}", str(PATH_LIMIT)), encoding="utf-8")
 
 
-def parse_query(output, sources, operands):
+def parse_query(output, sources, operands, *, channel="PATH_FLOW", matched_endpoints=None):
     matches, sinks, counts = {}, {}, {}
     paths = defaultdict(list)
     for line in output.splitlines():
-        if not line.startswith("PATH_FLOW\t"):
+        if not line.startswith(channel + "\t"):
             continue
         _, kind, *fields = line.split("\t")
         if kind == "NODE":
@@ -218,7 +251,7 @@ def parse_query(output, sources, operands):
             source_id, file, line, _, kind = nodes[0]
             if (source_id not in verified_sources or (file, line) != sources[source_id][:2] or kind != "Call"
                     or any(node[0] != source_id for node in nodes)):
-                raise ValueError("Joern path does not start at the verified HTTP read.")
+                raise ValueError("Joern path does not start at its typed input call.")
             candidates.append((sources[source_id], nodes))
         status = "no_candidate_path"
         if sinks[i] != (1, 1):
@@ -228,6 +261,8 @@ def parse_query(output, sources, operands):
         elif candidates:
             status = "candidate_paths"
         results[operand] = {"status": status, "search_limit_hit": total > PATH_LIMIT, "candidates": candidates}
+    if matched_endpoints is not None:
+        matched_endpoints.update(sources[i] for i in verified_sources)
     return results, len(verified_sources)
 
 
@@ -363,6 +398,15 @@ def operand_value_view(origin, facts, code, reference):
             "finding": "Java follows the parameter value into the verified file operand. "
                        "Directory containment requires separate evidence.",
         }
+    if (origin in {"external_input_in_expression", "possible_external_input_in_expression"}
+            and {"http_header_names", "header_name_element", "header_name_selected_assignment"} <= roles):
+        value["request_header_name_route"] = {
+            "scope": "Only on the modeled normal exit after the header-name assignment and break.",
+            "finding": "Trên nhánh có phần tử thỏa điều kiện trong vòng lặp, Java lần được tên header đến "
+                       "đúng đối số tệp. Trường hợp không chọn được phần tử vẫn có giá trị dự phòng.",
+            "references": [step for step in steps if step["role"] == "http_header_names"
+                           or step["role"].startswith("header_name_")],
+        }
     if "helper_return" in roles and any(role.startswith("actual_argument_") for role in roles):
         value["verified_helper_dependency"] = (
             "The modeled helper return carries a value from the listed actual argument at the call site."
@@ -450,6 +494,13 @@ def bundle(row, operands, traces, indexed, code, hashes, *, audit=None, collecti
                 "steps": [reference(**step) for step in steps],
                 "omitted_steps": omitted, "unlocated_nodes": missing,
             }
+            if "candidate_id" in site:
+                path["source"].update(semantic_status="qwen_source_candidate", candidate_id=site["candidate_id"])
+                if library := site.get("library"):
+                    path["source"]["library"] = {
+                        "contract": library["contract"], "origin": library["origin"],
+                        "binding": reference(origin[0], library["origin_line"]),
+                    }
             if context:
                 name, start, end = context["path"], context["line"], context["end_line"]
                 visible[name].update(range(start, end + 1))

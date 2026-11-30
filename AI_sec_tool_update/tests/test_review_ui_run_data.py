@@ -4,10 +4,55 @@ import unittest
 
 from common.ollama_review import digest
 from common.run_io import save_json
-from review_ui.run_data import citation_progress, citation_source_name, list_runs, run_info
+from review_ui.run_data import citation_progress, citation_source_name, list_runs, load_cases, run_info, totals
 
 
 class ReviewRunDiscoveryTest(unittest.TestCase):
+    def test_juliet_ab_references_and_pending_changes_use_the_right_case_files(self):
+        settings = {"mode": "ollama", "analysis_id": "scan", "model_digest": "model", "prompt_sha256": "prompt",
+                    "schema_sha256": "schema", "evidence_layout": "operand-first", "options": {"seed": 42}}
+        first_request, new_request = {"prompt": "{}"}, {"prompt": '{"new": true}'}
+
+        def item(key, line, request):
+            return {"issue_id": key, "source": "source", "request_sha256": digest(request),
+                    "alert": {"cwe": "CWE-22", "component": "project:Case.java", "start_line": line}}
+
+        def result(key, request, verdict):
+            return {"issue_id": key, "request": request, "assessment": {"verdict": verdict}}
+
+        first, second = item("first", 2, first_request), item("second", 3, first_request)
+        changed = item("second", 3, new_request)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = root / "juliet"
+            trial = baseline / "B"
+            save_json(baseline / "llm/manifest.json", {**settings, "cases": [first, second]})
+            save_json(baseline / "llm/case-0001.json", result("first", first_request, "LIKELY_TP"))
+            save_json(baseline / "llm/case-0002.json", result("second", first_request, "LIKELY_FP"))
+            save_json(baseline / "reference-by-issue.json", {
+                "first": {"expected": "LIKELY_TP", "path": "Case.java", "line": 2},
+                "second": {"expected": "LIKELY_FP", "path": "Case.java", "line": 3},
+            })
+            before = {"warnings": 2, "correct": 2, "cases": {"first": {}, "second": {}}}
+            save_json(baseline / "summary.json", before)
+            cases, summary = load_cases(run_info(root, "juliet"))
+            self.assertEqual([case["reference"] for case in cases], [True, False])
+            self.assertEqual(totals(cases, summary)["correct"], 2)
+            save_json(trial / "comparison.json", {"A": before, "B": before, "new_verdict_calls": []})
+            cases, summary = load_cases(run_info(root, "juliet/B"))
+            self.assertEqual(totals(cases, summary)["correct"], 2)
+            (trial / "comparison.json").unlink()
+            save_json(trial / "llm-changed/manifest.json", {**settings, "cases": [changed]})
+            run = run_info(root, "juliet/B")
+            cases, summary = load_cases(run)
+            self.assertEqual([case["status"] for case in cases], ["LIKELY_TP", "pending"])
+            self.assertEqual((run["saved"], totals(cases, summary)["reference_count"]), (1, 2))
+            save_json(trial / "llm-changed/case-0001.json", result("second", new_request, "LIKELY_TP"))
+            save_json(trial / "comparison.json", {"A": before, "B": {"correct": 1}, "new_verdict_calls": ["second"]})
+            cases, summary = load_cases(run_info(root, "juliet/B"))
+            self.assertEqual([case["outcome"] for case in cases], ["TP", "FP"])
+            self.assertEqual(totals(cases, summary)["correct"], 1)
+
     def test_recognizes_typed_stage_and_citation_progress_without_following_symlinks(self):
         request = {"prompt": "{}"}
 

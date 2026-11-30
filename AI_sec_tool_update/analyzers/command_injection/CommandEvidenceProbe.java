@@ -1,8 +1,10 @@
 import com.sun.source.tree.*;
 import com.sun.source.util.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,7 +20,7 @@ public class CommandEvidenceProbe {
         "javax.servlet.ServletRequest", "javax.servlet.http.HttpServletRequest",
         "jakarta.servlet.ServletRequest", "jakarta.servlet.http.HttpServletRequest");
     private static final Set<String> REQUEST_READS = Set.of(
-        "getParameter", "getParameterValues", "getParameterMap", "getHeader", "getHeaders",
+        "getParameter", "getParameterValues", "getParameterMap", "getParameterNames", "getHeader", "getHeaders",
         "getQueryString", "getRequestURI", "getPathInfo", "getReader", "getInputStream");
 
     static boolean isHttpRead(String owner, String method) {
@@ -47,13 +49,16 @@ public class CommandEvidenceProbe {
         private final Map<Tree, Integer> scopes = new IdentityHashMap<>();
         private final CommandValueEvidence values;
 
-        Sites(CompilationUnitTree unit, Trees trees, Types types, Map<java.net.URI, String> sourceNames) {
+        Sites(CompilationUnitTree unit, Trees trees, Types types, Map<java.net.URI, String> sourceNames,
+              PathFactoryDispatch factory, Set<String> pinnedResources, Set<String> stringResources,
+              boolean directoryReadOnlyInSnapshot) {
             this.unit = unit;
             this.trees = trees;
             this.types = types;
             this.positions = trees.getSourcePositions();
             this.values = Boolean.getBoolean("command.valueEvidence")
-                ? new CommandValueEvidence(trees, this::firstLine, sourceNames) : null;
+                ? new CommandValueEvidence(trees, this::firstLine, sourceNames, factory, pinnedResources, stringResources,
+                                           directoryReadOnlyInSnapshot) : null;
         }
 
         private long line(long position) {
@@ -94,6 +99,41 @@ public class CommandEvidenceProbe {
             return null;
         }
 
+        private ExpressionTree directCall(StatementTree statement) {
+            if (statement instanceof VariableTree variable) return variable.getInitializer();
+            if (statement instanceof ExpressionStatementTree expression) return expression.getExpression();
+            return null;
+        }
+
+        private void reportAdjacentStart(TreePath config, TreePath scope, Tree statement, Object binding,
+                                         List<? extends ExpressionTree> arguments) {
+            if (!(binding instanceof VariableElement) || !(statement instanceof StatementTree configured)
+                    || directCall(configured) != config.getLeaf()) return;
+            // A command call can evaluate arguments after capturing a receiver. Restrict this proof to simple reads.
+            if (config.getLeaf() instanceof MethodInvocationTree
+                    && arguments.stream().anyMatch(arg -> !(arg instanceof IdentifierTree || arg instanceof LiteralTree))) return;
+            var statementPath = TreePath.getPath(scope, statement);
+            var parent = statementPath.getParentPath();
+            if (!(parent.getLeaf() instanceof BlockTree block)) return;
+            var statements = block.getStatements();
+            int next = statements.indexOf(statement) + 1;
+            if (next < 1 || next >= statements.size()) return;
+            var successor = statements.get(next);
+            var successorPath = new TreePath(parent, successor);
+            if (successor instanceof TryTree attempt && attempt.getResources().isEmpty()
+                    && !attempt.getBlock().getStatements().isEmpty()) {
+                successor = attempt.getBlock().getStatements().get(0);
+                successorPath = new TreePath(new TreePath(successorPath, attempt.getBlock()), successor);
+            }
+            if (!(directCall(successor) instanceof MethodInvocationTree start) || !start.getArguments().isEmpty()) return;
+            var startPath = new TreePath(successorPath, start);
+            if (trees.getElement(startPath) instanceof ExecutableElement target && target.getSimpleName().contentEquals("start")
+                    && target.getEnclosingElement().toString().equals("java.lang.ProcessBuilder")
+                    && binding.equals(builderBinding(startPath, start))) {
+                System.out.printf("LAUNCH\t%d%n", firstLine(start));
+            }
+        }
+
         private void report(Tree call, List<? extends ExpressionTree> arguments) {
             var path = getCurrentPath();
             if (!(trees.getElement(path) instanceof ExecutableElement api)
@@ -124,6 +164,7 @@ public class CommandEvidenceProbe {
                 kind, owner, method, String.join(",", parameters), firstLine(call), lastLine(call),
                 firstLine(statement), lastLine(statement), firstLine(scope.getLeaf()), lastLine(scope.getLeaf()), scopeId, bindingId,
                 argumentLines);
+            if (kind.endsWith("_config")) reportAdjacentStart(path, scope, statement, binding, arguments);
             if (values != null) values.report(path, scope, kind, arguments);
         }
 
@@ -138,6 +179,29 @@ public class CommandEvidenceProbe {
         }
     }
 
+    private static boolean hasDirectoryWriter(Trees trees, Iterable<? extends CompilationUnitTree> units) {
+        var scanner = new TreePathScanner<Boolean, Void>() {
+            @Override public Boolean visitMethodInvocation(MethodInvocationTree call, Void unused) {
+                if (trees.getElement(getCurrentPath()) instanceof ExecutableElement method
+                        && method.getEnclosingElement().toString().equals("java.lang.System")) {
+                    String name = method.getSimpleName().toString();
+                    if (name.equals("setProperties") || name.equals("getProperties")) return true;
+                    if (name.equals("setProperty") || name.equals("clearProperty")) {
+                        if (call.getArguments().isEmpty() || !(call.getArguments().get(0) instanceof LiteralTree word)
+                                || "user.dir".equals(word.getValue())) return true;
+                    }
+                }
+                return super.visitMethodInvocation(call, unused);
+            }
+
+            @Override public Boolean reduce(Boolean first, Boolean second) {
+                return Boolean.TRUE.equals(first) || Boolean.TRUE.equals(second);
+            }
+        };
+        for (var unit : units) if (Boolean.TRUE.equals(scanner.scan(unit, null))) return true;
+        return false;
+    }
+
     public static void main(String[] args) throws Exception {
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
@@ -148,7 +212,7 @@ public class CommandEvidenceProbe {
             var sourceNames = new HashMap<java.net.URI, String>();
             sources.add(primary);
             sourceNames.put(primary.toUri(), "F0");
-            for (int i = 3; i < args.length; i++) {
+            for (int i = 5; i < args.length; i++) {
                 var helper = support.resolve(args[i]);
                 sources.add(helper);
                 sourceNames.put(helper.toUri(), args[i]);
@@ -163,9 +227,29 @@ public class CommandEvidenceProbe {
             task.analyze();
             long errors = diagnostics.getDiagnostics().stream().filter(d -> d.getKind() == Diagnostic.Kind.ERROR).count();
             System.out.printf("STATUS\t%d%n", errors);
+            var filesByUnit = new IdentityHashMap<CompilationUnitTree, String>();
+            for (var unit : units) filesByUnit.put(unit, sourceNames.get(unit.getSourceFile().toUri()));
+            var properties = new HashMap<String, PathFactoryDispatch.Property>();
+            for (var record : Files.readAllLines(Path.of(args[3]), StandardCharsets.UTF_8)) {
+                var fields = record.split("\t", -1);
+                properties.put(fields[0] + ":" + fields[1],
+                               new PathFactoryDispatch.Property(fields[3], Long.parseLong(fields[4]), fields[2]));
+            }
+            var trees = Trees.instance(task);
+            var types = task.getTypes();
+            var factory = new PathFactoryDispatch(trees, types, task.getElements(), filesByUnit, properties);
+            var resources = new HashSet<String>();
+            var stringResources = new HashSet<String>();
+            for (var record : Files.readAllLines(Path.of(args[4]), StandardCharsets.UTF_8)) {
+                var fields = record.split("\t", -1);
+                resources.add(fields[0]);
+                if (fields[1].equals("1")) stringResources.add(fields[0]);
+            }
+            boolean directoryReadOnlyInSnapshot = !hasDirectoryWriter(trees, units);
             for (var unit : units) {
                 if (unit.getSourceFile().toUri().equals(primary.toUri())) {
-                    new Sites(unit, Trees.instance(task), task.getTypes(), sourceNames).scan(unit, null);
+                    new Sites(unit, trees, types, sourceNames, factory, resources, stringResources,
+                              directoryReadOnlyInSnapshot).scan(unit, null);
                 }
             }
         }
