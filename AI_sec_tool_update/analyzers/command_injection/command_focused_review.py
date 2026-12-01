@@ -7,8 +7,11 @@ from pathlib import Path
 
 from common.ollama_review import MODEL, OPTIONS, digest, read, read_results, serial
 
-from .command_evidence_ids import EVIDENCE_PROFILE, EVIDENCE_PROMPT, EVIDENCE_VERSION, build_evidence, evidence_schema
+from .command_evidence_ids import (
+    EVIDENCE_PROFILE, EVIDENCE_PROMPT, EVIDENCE_VERSION, LEGACY_EVIDENCE_PROMPT, build_evidence, evidence_schema,
+)
 from .command_path_review import CONTROL_EFFECTS, INDEPENDENT_ORIGINS, verified_child_uses
+from .command_review_proof import COMMAND_EFFECTS, evidence_gaps, explain_gap
 
 
 FOCUSED_PROMPT = """Rà soát cảnh báo Command Injection (CWE-78) theo các đường được cung cấp.
@@ -22,7 +25,7 @@ hoặc UNKNOWN khi thiếu bằng chứng. Trả JSON explanation, citations, pa
 """
 
 
-def review_candidates(context):
+def review_candidates(context, *, check_proof=False):
     paths = context["paths"]
     if context.get("scope") == "process_builder_configuration" and not context.get("execution"):
         return [], "builder_start_unverified"
@@ -40,10 +43,12 @@ def review_candidates(context):
     scoped_origins = {"pinned_program", "process_configuration"}
     selected = [path for path in paths if path["value_origin"] in scoped_origins
                 or path["Sink"]["effect"] in {"command_text", "interpreter_text", "environment"}]
+    if check_proof and not any(path["Sink"]["effect"] in COMMAND_EFFECTS for path in selected):
+        selected.extend(path for path in paths if path["Sink"]["effect"] in COMMAND_EFFECTS)
     return selected or paths, "independent_operands"
 
 
-def _brief(row, candidates, reason):
+def _brief(row, candidates, reason, gaps=()):
     alert = row["alert"]
     context = row["review_context"]
     shown = defaultdict(set)
@@ -68,6 +73,11 @@ def _brief(row, candidates, reason):
 
     if context.get("execution"):
         include(context["execution"])
+    for gap in gaps:
+        if "file_id" in gap:
+            include(gap)
+        for ref in gap.get("verified_source", []):
+            include(ref)
     resources = context.get("resource_candidates", []) if any(
         path["Sink"]["effect"] == "environment" and path["value_origin"] == "http_input_in_value"
         for path in candidates) else []
@@ -106,28 +116,37 @@ def _brief(row, candidates, reason):
              "require_operand_citation": True}, payload)
 
 
-def plan_focused_reviews(items, previous_records, schema, *, use_evidence_ids=False, compare_all=False):
+def plan_focused_reviews(items, previous_records, schema, *, use_evidence_ids=False, compare_all=False,
+                         evidence_version=None):
     selected, plan = {}, []
+    check_proof = evidence_version == EVIDENCE_VERSION
     for issue, (row, original_request) in items.items():
         previous = previous_records.get(issue, {}).get("assessment")
         if not previous or (not compare_all and previous["verdict"] != "UNKNOWN"):
             continue
-        candidates, reason = review_candidates(row["review_context"])
+        candidates, reason = review_candidates(row["review_context"], check_proof=check_proof)
         entry = {"issue_id": issue, "sample": Path(row["source"]["path"]).stem,
                      "reason": reason, "selected": bool(candidates),
                      "path_ids": [path["path_id"] for path in candidates]}
+        gaps = evidence_gaps(row) if check_proof else []
+        if gaps:
+            entry["evidence_gaps"] = gaps
+            entry["gap_details"] = [explain_gap(gap) for gap in gaps]
         plan.append(entry)
         if not candidates:
             continue
-        assessed, payload = _brief(row, candidates, reason)
+        assessed, payload = _brief(row, candidates, reason, gaps)
         if use_evidence_ids:
-            facts, cards = build_evidence(assessed, candidates)
+            facts, cards = build_evidence(assessed, candidates, check_proof=check_proof)
             if not cards:
                 entry.update(selected=False, reason="citation_evidence_incomplete")
                 continue
             entry["evidence_ids"] = list(cards)
             assessed["evidence_cards"] = cards
-            system = EVIDENCE_PROMPT
+            system = EVIDENCE_PROMPT if check_proof else LEGACY_EVIDENCE_PROMPT
+            if check_proof:
+                assessed["check_review_proof"] = True
+                facts["evidence_gaps"] = gaps
             prompt = json.dumps({"static_analysis": facts, "evidence": cards, **payload}, ensure_ascii=False)
         else:
             system, prompt = FOCUSED_PROMPT, serial(payload)
@@ -142,6 +161,7 @@ def load_focused_run(previous, collected, collection_hashes, analysis_id, refere
     use_ids = profile == EVIDENCE_PROFILE
     if (profile, manifest["version"]) not in {("focused-review", "command-evidence-v6"),
                                                (EVIDENCE_PROFILE, "command-review-v7"), (EVIDENCE_PROFILE, "command-review-v8"),
+                                               (EVIDENCE_PROFILE, "command-review-v9"),
                                                (EVIDENCE_PROFILE, EVIDENCE_VERSION)}:
         raise ValueError("Phiên bản lượt rà soát đã lưu chưa được hỗ trợ.")
     folder = previous / "evidence"
@@ -151,10 +171,11 @@ def load_focused_run(previous, collected, collection_hashes, analysis_id, refere
     snapshot = read(folder / "manifest.json")
     summary_path = previous / "summary.json"
     evidence_hash = manifest.get("evidence_sha256") or manifest.get("refreshed_evidence_sha256") or manifest["source_evidence_sha256"]
+    system = (EVIDENCE_PROMPT if manifest["version"] == EVIDENCE_VERSION else LEGACY_EVIDENCE_PROMPT) if use_ids else FOCUSED_PROMPT
     if (manifest["analysis_id"] != analysis_id or snapshot["analysis_id"] != analysis_id
             or manifest["model"] != MODEL or manifest["options"] != OPTIONS or not manifest.get("model_digest")
             or manifest["model_digest"] != manifest["source_model_digest"]
-            or manifest["prompt_sha256"] != digest(EVIDENCE_PROMPT if use_ids else FOCUSED_PROMPT)
+            or manifest["prompt_sha256"] != digest(system)
             or snapshot["state"] != "COMPLETED" or snapshot["collection_hashes"] != collection_hashes
             or not evidence_hash == snapshot["evidence_sha256"] == sha256(evidence).hexdigest()
             or (reference_hash and summary_path.exists() and read(summary_path)["reference_sha256"] != reference_hash)):
@@ -173,7 +194,8 @@ def load_focused_run(previous, collected, collection_hashes, analysis_id, refere
     items = planner(rows, snapshot.get("evidence_layout", "baseline"),
                     show_guidance=snapshot["version"] != "command-evidence-v4")
     candidates = {issue: {"assessment": {"verdict": "UNKNOWN"}} for issue in saved}
-    expected, _ = plan_focused_reviews(items, candidates, evidence_schema if use_ids else schema, use_evidence_ids=use_ids)
+    expected, _ = plan_focused_reviews(items, candidates, evidence_schema if use_ids else schema, use_evidence_ids=use_ids,
+                                       evidence_version=manifest["version"])
     if expected.keys() != saved.keys():
         raise ValueError("Không dựng lại được bộ yêu cầu của lượt rà soát cũ.")
     records = {}

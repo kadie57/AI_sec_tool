@@ -440,6 +440,18 @@ def operand_value_view(origin, facts, code, reference):
     return value
 
 
+def same_method_operand_lines(row, target):
+    """Return typed same-method producer lines for this exact file operand."""
+    uses = row["java_evidence"].get("same_method_path_use", {}).get("uses", [])
+    for use in uses:
+        operation = use["operation"]
+        if (operation["line"], operation["owner"], operation["method"], use["path_input"]) == (
+            target["api_line"], target["owner"], target["method"], target["path_input"],
+        ):
+            return use["evidence_lines"]
+    return []
+
+
 def bundle(row, operands, traces, indexed, code, hashes, *, audit=None, collection_steps=None, build_sites=None):
     main_file = row["source"]["path"]
     file_ids = {main_file: "F0"}
@@ -458,7 +470,13 @@ def bundle(row, operands, traces, indexed, code, hashes, *, audit=None, collecti
         trace = traces[key]
         origin_at_operand, facts = proofs[0] if proofs and proofs[0] else (None, [])
         if origin_at_operand is not None:
-            target = {**target, "java_operand_value": operand_value_view(origin_at_operand, facts, code, reference)}
+            value = operand_value_view(origin_at_operand, facts, code, reference)
+            shown = {step["line"] for step in value["steps"] if step["file_id"] == "F0"} | {target["api_line"]}
+            transfer = [n for n in same_method_operand_lines(row, target)
+                        if n not in shown and 1 <= n <= len(code[main_file]) and code[main_file][n - 1].strip()]
+            if transfer:
+                value["same_method_file_value_transfer"] = [reference(main_file, n) for n in transfer]
+            target = {**target, "java_operand_value": value}
         paths, seen = [], set()
         kept = []
         for origin, nodes in trace["candidates"]:

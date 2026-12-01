@@ -41,7 +41,13 @@ def file_sha(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def freeze(benchmark, classpath_file, development_run, output, quota):
+def review_configuration():
+    return {"evidence_version": VERSION, "version": EVIDENCE_VERSION, "request_profile": EVIDENCE_PROFILE,
+            "model": MODEL, "options": OPTIONS, "prompt_sha256": digest(EVIDENCE_PROMPT),
+            "schema_sha256": digest(EVIDENCE_SCHEMA)}
+
+
+def freeze(benchmark, classpath_file, development_run, output, quota, *, seed=SEED, exclude_plans=()):
     dev = read(DEVELOPMENT / "manifest.json")
     review = read(development_run / "llm/manifest.json")
     commit = dev["benchmark_commit"]
@@ -59,6 +65,17 @@ def freeze(benchmark, classpath_file, development_run, output, quota):
         raise ValueError("Classpath khác bản đã khóa.")
     excluded = set(read(USED)["ids"])
     excluded.update(Path(name).stem for name in dev["source_hashes"])
+    excluded_hashes = set(dev["source_hashes"].values())
+    exclusion_inputs = {}
+    for path in exclude_plans:
+        raw_plan = path.read_bytes()
+        saved = read(path)
+        if saved["benchmark_commit"] != commit:
+            raise ValueError("Kế hoạch loại trừ phải thuộc cùng commit BenchmarkJava.")
+        blocked = saved["source_hashes"]
+        excluded.update(Path(name).stem for name in blocked)
+        excluded_hashes.update(blocked.values())
+        exclusion_inputs[str(path.resolve())] = sha256(raw_plan).hexdigest()
     for report in (ROOT / "runs").glob("owasp-cwe78-*/summary.json"):
         excluded.update(case["sample"] for case in read(report).get("qwen", {}).get("cases", []))
     raw = source_at_commit("expectedresults-1.2.csv")
@@ -73,15 +90,14 @@ def freeze(benchmark, classpath_file, development_run, output, quota):
         raise ValueError("Không đủ mẫu CWE-78 mới cho cả hai nhãn.")
     output.mkdir()
     labels, hashes = {}, {}
-    development_hashes = set(dev["source_hashes"].values())
     for label, candidates in groups.items():
-        ordered = sorted(candidates, key=lambda name: sha256(f"{SEED}|{label}|{name}".encode()).hexdigest())
+        ordered = sorted(candidates, key=lambda name: sha256(f"{seed}|{label}|{name}".encode()).hexdigest())
         taken = 0
         for sample in ordered:
             path = SOURCE_DIR / f"{sample}.java"
             source = source_at_commit(path)
             checksum = sha256(source).hexdigest()
-            if checksum in development_hashes or checksum in hashes.values():
+            if checksum in excluded_hashes or checksum in hashes.values():
                 continue
             labels[sample] = {"category": "cmdi", "cwe": "78", "real_vulnerability": label == "true"}
             hashes[path.as_posix()] = checksum
@@ -98,8 +114,10 @@ def freeze(benchmark, classpath_file, development_run, output, quota):
     save_json(output / "plan.json", {
         "state": "PLANNED_NOT_SCANNED", "benchmark_commit": commit, "reference_csv_sha256": sha256(raw).hexdigest(),
         "reference_labels_sha256": file_sha(reference), "source_hashes": hashes, "support_classpath": classpath,
-        "selection": {"seed": SEED, "quota_per_label": quota, "excluded_sample_count": len(excluded)},
+        "selection": {"seed": seed, "quota_per_label": quota, "excluded_sample_count": len(excluded),
+                      "excluded_plans_sha256": exclusion_inputs},
         "development_project": dev["project"], "model_digest": review["model_digest"], "command_rule": RULE,
+        "review": review_configuration(),
     })
     print(output / "plan.json")
 
@@ -119,6 +137,8 @@ def check_plan(folder):
             or Counter(row["real_vulnerability"] for row in labels.values()) != {True: quota, False: quota}
             or not re.fullmatch(r"[a-f0-9]{64}", plan["model_digest"])):
         raise ValueError("Tập CWE-78 khác nguồn, nhãn hoặc model đã chốt.")
+    if "review" in plan and plan["review"] != review_configuration():
+        raise ValueError("Phiên bản hoặc cấu hình thẩm định khác kế hoạch holdout đã chốt.")
     jars = [Path(entry["path"]) for entry in plan["support_classpath"]]
     if java_dependencies(jars) != plan["support_classpath"]:
         raise ValueError("Classpath khác bản đã khóa.")
@@ -202,7 +222,8 @@ def evaluate(plan, sources, reference, support, output, issues, timeout):
                                     support=support)
         base = plan_requests(rows, CONTEXTUAL_LAYOUT)
         candidates = {issue: {"assessment": {"verdict": "UNKNOWN"}} for issue in rows}
-        items, entries = plan_focused_reviews(base, candidates, evidence_schema, use_evidence_ids=True)
+        items, entries = plan_focused_reviews(base, candidates, evidence_schema, use_evidence_ids=True,
+                                              evidence_version=EVIDENCE_VERSION)
         config = {"model": MODEL, "options": OPTIONS, "analysis_id": scan["analysis_id"],
                   "version": EVIDENCE_VERSION, "prompt_sha256": digest(EVIDENCE_PROMPT),
                   "schema_sha256": digest(EVIDENCE_SCHEMA), "request_profile": EVIDENCE_PROFILE,
@@ -239,6 +260,9 @@ def main():
     freeze_args.add_argument("--development-run", type=Path, required=True)
     freeze_args.add_argument("--out", type=Path, required=True)
     freeze_args.add_argument("--per-label", type=int, default=10, choices=range(1, 51), metavar="1–50")
+    freeze_args.add_argument("--seed", default=SEED)
+    freeze_args.add_argument("--exclude-plan", type=Path, action="append", default=[],
+                             help="Loại toàn bộ mẫu trong một kế hoạch trước, gồm các ca bị hoãn.")
     check = steps.add_parser("check")
     run = steps.add_parser("run")
     for command in (check, run):
@@ -248,7 +272,8 @@ def main():
     args = parser.parse_args()
     output = args.out.resolve()
     if args.step == "freeze":
-        freeze(args.benchmark_root.resolve(), args.classpath_plan, args.development_run, output, args.per_label)
+        freeze(args.benchmark_root.resolve(), args.classpath_plan, args.development_run, output, args.per_label,
+               seed=args.seed, exclude_plans=args.exclude_plan)
         return
     holdout = args.holdout.resolve()
     if output.is_relative_to(holdout):

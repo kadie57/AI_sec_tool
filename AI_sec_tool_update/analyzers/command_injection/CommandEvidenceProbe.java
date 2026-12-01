@@ -41,6 +41,7 @@ public class CommandEvidenceProbe {
     }
 
     private static class Sites extends TreePathScanner<Void, Void> {
+        private static final int MAX_LAUNCH_STATEMENTS = 16;
         private final CompilationUnitTree unit;
         private final Trees trees;
         private final Types types;
@@ -105,8 +106,16 @@ public class CommandEvidenceProbe {
             return null;
         }
 
-        private void reportAdjacentStart(TreePath config, TreePath scope, Tree statement, Object binding,
-                                         List<? extends ExpressionTree> arguments) {
+        private boolean transparentStatement(TreePath path) {
+            if (path.getLeaf() instanceof EmptyStatementTree) return true;
+            if (path.getLeaf() instanceof VariableTree variable) {
+                return variable.getInitializer() == null || variable.getInitializer() instanceof LiteralTree;
+            }
+            return false;
+        }
+
+        private void reportEffectiveStart(TreePath config, TreePath scope, Tree statement, Object binding,
+                                          List<? extends ExpressionTree> arguments) {
             if (!(binding instanceof VariableElement) || !(statement instanceof StatementTree configured)
                     || directCall(configured) != config.getLeaf()) return;
             // A command call can evaluate arguments after capturing a receiver. Restrict this proof to simple reads.
@@ -116,21 +125,35 @@ public class CommandEvidenceProbe {
             var parent = statementPath.getParentPath();
             if (!(parent.getLeaf() instanceof BlockTree block)) return;
             var statements = block.getStatements();
-            int next = statements.indexOf(statement) + 1;
-            if (next < 1 || next >= statements.size()) return;
-            var successor = statements.get(next);
-            var successorPath = new TreePath(parent, successor);
-            if (successor instanceof TryTree attempt && attempt.getResources().isEmpty()
-                    && !attempt.getBlock().getStatements().isEmpty()) {
-                successor = attempt.getBlock().getStatements().get(0);
-                successorPath = new TreePath(new TreePath(successorPath, attempt.getBlock()), successor);
-            }
-            if (!(directCall(successor) instanceof MethodInvocationTree start) || !start.getArguments().isEmpty()) return;
-            var startPath = new TreePath(successorPath, start);
-            if (trees.getElement(startPath) instanceof ExecutableElement target && target.getSimpleName().contentEquals("start")
-                    && target.getEnclosingElement().toString().equals("java.lang.ProcessBuilder")
-                    && binding.equals(builderBinding(startPath, start))) {
-                System.out.printf("LAUNCH\t%d%n", firstLine(start));
+            int first = statements.indexOf(statement) + 1;
+            if (first < 1) return;
+            for (int index = first; index < Math.min(statements.size(), first + MAX_LAUNCH_STATEMENTS); index++) {
+                var successor = statements.get(index);
+                var successorPath = new TreePath(parent, successor);
+                if (transparentStatement(successorPath)) continue;
+                if (successor instanceof TryTree attempt && attempt.getResources().isEmpty()
+                        && !attempt.getBlock().getStatements().isEmpty()) {
+                    successor = attempt.getBlock().getStatements().get(0);
+                    successorPath = new TreePath(new TreePath(successorPath, attempt.getBlock()), successor);
+                }
+                if (directCall(successor) instanceof MethodInvocationTree invoked) {
+                    var site = new TreePath(successorPath, invoked);
+                    if (trees.getElement(site) instanceof ExecutableElement target
+                            && target.getEnclosingElement().toString().equals("java.lang.ProcessBuilder")
+                            && binding.equals(builderBinding(site, invoked))) {
+                        if (target.getSimpleName().contentEquals("start") && invoked.getArguments().isEmpty()) {
+                            System.out.printf("LAUNCH\t%d\t%s%n", firstLine(invoked),
+                                              index == first ? "adjacent" : "unchanged");
+                            return;
+                        }
+                        if (target.getSimpleName().contentEquals("command") && !invoked.getArguments().isEmpty()) {
+                            System.out.printf("LAUNCH_GAP\t%d\tconfiguration_replaced%n", firstLine(invoked));
+                            return;
+                        }
+                    }
+                }
+                System.out.printf("LAUNCH_GAP\t%d\tintervening_effect_unverified%n", firstLine(successor));
+                return;
             }
         }
 
@@ -164,7 +187,7 @@ public class CommandEvidenceProbe {
                 kind, owner, method, String.join(",", parameters), firstLine(call), lastLine(call),
                 firstLine(statement), lastLine(statement), firstLine(scope.getLeaf()), lastLine(scope.getLeaf()), scopeId, bindingId,
                 argumentLines);
-            if (kind.endsWith("_config")) reportAdjacentStart(path, scope, statement, binding, arguments);
+            if (kind.endsWith("_config")) reportEffectiveStart(path, scope, statement, binding, arguments);
             if (values != null) values.report(path, scope, kind, arguments);
         }
 

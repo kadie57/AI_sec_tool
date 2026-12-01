@@ -162,7 +162,12 @@ final class CommandValueEvidence {
             if (!steps.isEmpty()) steps += ",";
             steps += external;
         }
-        String control = childPrograms.isEmpty() || index != 1 ? "" : flow.environmentControl(value);
+        String entry = index == 1 ? flow.environmentControl(value) : "";
+        String control = childPrograms.isEmpty() ? "" : entry;
+        String gap = "";
+        if (index == 1 && origin.equals("http_input_in_value") && control.isEmpty()) {
+            gap = entry.isEmpty() ? "environment_entry_name_unverified" : "child_program_or_env_vector_unverified";
+        }
         String transformations = control.isEmpty() ? "" : value.steps().stream()
             .map(path -> {
                 String role = transformation(path), location = coordinate(path);
@@ -170,7 +175,7 @@ final class CommandValueEvidence {
             }).filter(ref -> !ref.isEmpty()).distinct().collect(Collectors.joining(","));
         return String.join("\t", "VALUE", kind, Integer.toString(index), Integer.toString(slot),
                            origin, source, sources, steps, conditions, effect, String.join(",", resources),
-                           control, control.isEmpty() ? "" : String.join(",", childPrograms), transformations);
+                           control, control.isEmpty() ? "" : String.join(",", childPrograms), transformations, gap);
     }
 
     private boolean interpreter(Object executable, Object option) {

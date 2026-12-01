@@ -23,7 +23,8 @@ def load_saved_run(previous, collected, collection_hashes, analysis_id, referenc
     source_summary = previous / "summary.json"
     profile = ("model", "options", "analysis_id", "version", "evidence_layout", "prompt_sha256", "schema_sha256",
                "single_line_schema_sha256", "evidence_sha256")
-    if (manifest["version"] not in {"command-evidence-v4", "command-evidence-v5", "command-evidence-v6", "command-evidence-v8", version}
+    if (manifest["version"] not in {"command-evidence-v4", "command-evidence-v5", "command-evidence-v6",
+                                   "command-evidence-v8", "command-evidence-v9", version}
             or manifest["analysis_id"] != analysis_id
             or manifest["model"] != MODEL or manifest["options"] != OPTIONS or not manifest.get("model_digest")
             or any(manifest.get(key) != evidence_manifest.get(key) for key in profile)

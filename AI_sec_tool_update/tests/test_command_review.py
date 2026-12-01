@@ -5,7 +5,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
-from analyzers.command_injection.command_evidence_ids import evidence_schema
+from analyzers.command_injection.command_evidence_ids import EVIDENCE_VERSION, evidence_schema
 from analyzers.command_injection.command_focused_review import plan_focused_reviews
 from analyzers.command_injection.command_support import bind_child_environment
 from analyzers.command_injection.run_command_review import (
@@ -265,9 +265,136 @@ class CommandCitationTest(unittest.TestCase):
                 assess(result, row)
                 self.assertEqual(result["assessment"]["verdict"], expected)
 
+    def test_proof_includes_both_builder_configuration_and_launch(self):
+        path = command_path("P1", "http_input_in_value", "interpreter_text", source=(reference(1),),
+                            steps=(reference(2),))
+        path["Sink"].update(line=3, role="argument")
+        row = self.row(path)
+        row["source"].update(path="Example.java", lines=["read input", "args.add(text);",
+                                                         "pb.command(args);", "pb.start();"])
+        row["review_context"].update(scope="process_builder_configuration",
+                                     execution={**reference(4), "relation": "adjacent_start_same_receiver"})
+        selected, _ = plan_focused_reviews({"issue": (row, {})}, {"issue": {"assessment": {"verdict": "UNKNOWN"}}},
+                                          evidence_schema, use_evidence_ids=True, evidence_version=EVIDENCE_VERSION)
+        focused, request = selected["issue"]
+        card = json.loads(request["prompt"])["evidence"]["E1"]["references"]
+        self.assertEqual(card["configuration"], [reference(3)])
+        self.assertEqual(card["process_start"], [reference(4)])
+        result = self.evidence_response("LIKELY_TP", ["E1"])
+        assess(result, focused)
+        self.assertTrue(result["citation_audit"]["complete"])
+        self.assertTrue({3, 4} <= {ref["line"] for ref in result["assessment"]["citations"]})
+        self.assertIn("Cấu hình tại F0:3", result["assessment"]["explanation"])
+        self.assertIn("bắt đầu ở F0:4", result["assessment"]["explanation"])
+
+    def test_fixed_proof_cites_reaching_read_and_keeps_the_joined_operand(self):
+        path = command_path("P1", "fixed_text", "command_text", steps=(reference(1), reference(2), reference(3)),
+                            argument_line=3)
+        path["Sink"].update(line=3, role="command_text")
+        row = self.row(path)
+        row["source"].update(path="Example.java", lines=['values.put("key", "fixed");',
+                                                         'String bar = values.get("key");',
+                                                         "runtime.exec(cmd + bar);"])
+        selected, _ = plan_focused_reviews({"issue": (row, {})}, {"issue": {"assessment": {"verdict": "UNKNOWN"}}},
+                                          evidence_schema, use_evidence_ids=True, evidence_version=EVIDENCE_VERSION)
+        focused, _ = selected["issue"]
+        result = self.evidence_response("LIKELY_FP", ["E1"])
+        assess(result, focused)
+        self.assertTrue(result["citation_audit"]["complete"])
+        self.assertIn(reference(2), result["assessment"]["citations"])
+        self.assertIn("cmd + bar", result["assessment"]["explanation"])
+        abstained = self.evidence_response("UNKNOWN", ["E1"])
+        assess(abstained, focused)
+        self.assertEqual(abstained["assessment"]["verdict"], "UNKNOWN")
+        self.assertIn("P1", abstained["assessment"]["explanation"])
+        self.assertIn("F0:3", abstained["assessment"]["explanation"])
+
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17 is required")
 class CommandReviewTest(unittest.TestCase):
+    def test_effective_builder_command_stops_at_replacement_or_mutation(self):
+        body = """class Example {
+    void inspect() throws Exception {
+        String[] first = {"first"};
+        String[] second = {"second"};
+        ProcessBuilder builder = new ProcessBuilder(first);
+        builder.command(second);
+        int marker = 1;
+        builder.start();
+        var list = new java.util.ArrayList<String>();
+        list.add("fixed");
+        ProcessBuilder mutable = new ProcessBuilder(list);
+        list.add("changed");
+        mutable.start();
+    }
+}
+"""
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                            "scanner_api": None, "source": source} for line in (5, 6, 11)}
+        with TemporaryDirectory() as work:
+            prepare_evidence(rows, Path(work) / "evidence", [], value_evidence=True)
+        planned = plan_requests(rows, CONTEXTUAL_LAYOUT)
+        context = {key: row["review_context"] for key, (row, _) in planned.items()}
+        self.assertEqual(context["5"]["launch_blocker"]["reason"], "configuration_replaced")
+        self.assertNotIn("execution", context["5"])
+        self.assertEqual(context["6"]["execution"], {**reference(8), "relation": "unchanged_command_same_receiver"})
+        self.assertEqual(context["11"]["launch_blocker"]["reason"], "intervening_effect_unverified")
+        self.assertNotIn("execution", context["11"])
+
+    def test_decoded_header_and_mixed_helper_returns_keep_separate_value_proofs(self):
+        body = """package javax.servlet.http;
+import java.io.File;
+import java.net.URLDecoder;
+interface HttpServletRequest {
+    java.util.Enumeration<String> getHeaders(String name);
+    java.util.Map<String, String[]> getParameterMap();
+}
+class Example {
+    void inspect(HttpServletRequest request) throws Exception {
+        String script = new File(Example.class.getClassLoader().getResource("fixture.sh").toURI().getPath()).getAbsolutePath();
+        var headers = request.getHeaders("sample");
+        if (headers != null && headers.hasMoreElements()) {
+            String decoded = URLDecoder.decode(headers.nextElement(), "UTF-8");
+            Runtime.getRuntime().exec(new String[]{script}, new String[]{decoded});
+        }
+        String[] items = request.getParameterMap().get("sample");
+        String bar = choose(items[0]);
+        String cmd = "";
+        Runtime.getRuntime().exec(cmd + bar);
+    }
+
+    private static String choose(String value) {
+        if (value == null) return "fixed";
+        return value;
+    }
+}
+"""
+        name = "src/main/resources/fixture.sh"
+        script = '#!/bin/sh\necho "$OUTPUT"\n'
+        support = {name: {"path": name, "sha256": sha256(script.encode()).hexdigest(),
+                          "lines": script.splitlines(), "java": False}}
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        rows = {str(line): {"alert": {"issue_id": str(line), "start_line": line, "end_line": line},
+                            "scanner_api": None, "source": source} for line in (14, 19)}
+        with TemporaryDirectory() as work:
+            prepare_evidence(rows, Path(work) / "evidence", [], value_evidence=True, support=support)
+        environment, = [item for item in rows["14"]["java_evidence"]["anchors"][0]["command_values"]
+                         if item["role"] == "environment"]
+        self.assertEqual(environment["environment_control"], "*")
+        self.assertEqual(environment["environment_transformations"], [{"kind": "url_decode", "path": "F0", "line": 13}])
+        command = rows["19"]["java_evidence"]["anchors"][0]["command_values"]
+        self.assertEqual({value["origin"] for value in command}, {"fixed_text", "http_input_in_value"})
+        tainted = [value for value in command if value["origin"] == "http_input_in_value"]
+        self.assertEqual({branch["taken"] for value in tainted for branch in value["conditions"]
+                          if branch["line"] == 12}, {True, False})
+        for value in tainted:
+            self.assertEqual(value["effect"], "program_selection")
+            self.assertEqual(value["source_lines"], [16])
+            self.assertTrue({17, 23, 24} <= set(value["step_lines"]))
+
     def test_string_exec_only_binds_a_verified_single_token_resource_path(self):
         body = """package javax.servlet;
 import java.io.File;

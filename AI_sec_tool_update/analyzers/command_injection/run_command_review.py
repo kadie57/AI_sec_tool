@@ -25,6 +25,7 @@ from .command_focused_review import load_focused_run, plan_focused_reviews
 from .command_path_review import add_citation_guidance, validate_paths, verified_child_uses
 from .command_replay import classification_outcome, replay_reviews
 from .command_retry import load_saved_run, retry_saved_reviews
+from .command_review_proof import audit_proof, enforce_review_proof, summarize_proofs
 from .command_support import (
     ENV_NAME, SCRIPT_PATH, bind_child_environment, load_support, one_token_resource, resource_consumer_candidates,
     select_support, stage_factory_properties, stage_support,
@@ -32,7 +33,7 @@ from .command_support import (
 
 
 RULES = frozenset({"findsecbugs:COMMAND_INJECTION", "findbugs:COMMAND_INJECTION"})
-VERSION = "command-evidence-v9"
+VERSION = "command-evidence-v10"
 PROBE = Path(__file__).with_name("CommandEvidenceProbe.java")
 VALUE_PROBE = PROBE.with_name("CommandValueEvidence.java")
 LOCAL_FLOW = PROBE.with_name("CommandLocalFlow.java")
@@ -152,13 +153,20 @@ def parse_sites(output, line_count, support=None):
     sites = []
     for row in rows:
         fields = row.split("\t")
-        if fields[0] == "LAUNCH":
-            _, coordinate = fields
-            line = int(coordinate)
+        if fields[0] in {"LAUNCH", "LAUNCH_GAP"}:
+            _, location, *kind = fields
+            relation, = kind or ["adjacent"]
+            line = int(location)
             if (not sites or not sites[-1]["role"].endswith("_config")
                     or not sites[-1]["end_line"] <= line <= sites[-1]["scope"][1]):
                 raise ValueError("Vị trí start không khớp cấu hình ProcessBuilder.")
-            sites[-1]["adjacent_start_line"] = line
+            if fields[0] == "LAUNCH" and relation in {"adjacent", "unchanged"}:
+                key = "adjacent_start_line" if relation == "adjacent" else "effective_start_line"
+                sites[-1][key] = line
+            elif fields[0] == "LAUNCH_GAP" and relation in {"configuration_replaced", "intervening_effect_unverified"}:
+                sites[-1]["launch_blocker"] = {"file_id": "F0", "line": line, "reason": relation}
+            else:
+                raise ValueError("Không nhận diện được quan hệ giữa cấu hình và start.")
             continue
         if fields[0] == "STEP":
             _, role, line, index = fields
@@ -182,7 +190,8 @@ def parse_sites(output, line_count, support=None):
             if not sites:
                 raise ValueError("Thiếu API tương ứng với bằng chứng về giá trị lệnh.")
             (_, role, index, slot, origin, argument, source_lines, step_lines, branch_lines, effect, resource_names,
-             environment_control, child_programs, transforms) = fields
+             environment_control, child_programs, transforms, *diagnostics) = fields
+            environment_gap, = diagnostics or [""]
             index, slot = int(index), int(slot)
             file, argument = reference(argument)
             sources, steps = references(source_lines), references(step_lines)
@@ -218,6 +227,9 @@ def parse_sites(output, line_count, support=None):
                     or (environment_control and (role != "environment" or slot != 0 or origin != "http_input_in_value"
                                                  or not re.fullmatch(rf"(?:\*|{ENV_NAME})", environment_control)))
                     or (transforms and not environment_control)
+                    or (environment_gap and (role != "environment" or origin != "http_input_in_value" or environment_control
+                                             or environment_gap not in {"environment_entry_name_unverified",
+                                                                        "child_program_or_env_vector_unverified"}))
                     or (origin == "process_configuration" and role != "working_directory")
                     or not -1 <= slot < 8 or role != expected_role or not set(sources) <= set(steps)
                     or file != "F0" or not begin <= argument <= end
@@ -238,6 +250,8 @@ def parse_sites(output, line_count, support=None):
                 value["conditions"] = branches
             if resources:
                 value["program_resources"] = resources
+            if environment_gap:
+                value["environment_gap"] = environment_gap
             if environment_control:
                 value["environment_control"] = environment_control
                 value["child_programs"] = programs
@@ -396,6 +410,8 @@ def contextual_evidence(java, helpers=(), resource_links=()):
             path["Sink"]["environment_index"] = value["environment_index"]
         if value.get("program_resources"):
             path["program_resource_ids"] = [file_ids[name] for name in value["program_resources"]]
+        if value.get("environment_gap"):
+            path["environment_gap"] = value["environment_gap"]
         if value.get("environment_control"):
             programs = {file_ids[name] for name in value["child_programs"]}
             path["child_environment_uses"] = bind_child_environment(value["environment_control"], programs,
@@ -444,9 +460,12 @@ def contextual_evidence(java, helpers=(), resource_links=()):
         result["process_configuration_scope"] = "Property user.dir has no attributed writer in the analyzed source snapshot."
     if any(path.get("program_resource_ids") for path in paths):
         result["program_resource_scope"] = "Resource selection assumes the pinned classpath files are deployed."
-    start_line = anchor.get("adjacent_start_line")
+    start_line = anchor.get("adjacent_start_line", anchor.get("effective_start_line"))
     if start_line is not None and any(site["line"] == start_line for site in java.get("start_candidates_same_receiver", [])):
-        result["execution"] = {"file_id": "F0", "line": start_line, "relation": "adjacent_start_same_receiver"}
+        relation = "adjacent_start_same_receiver" if "adjacent_start_line" in anchor else "unchanged_command_same_receiver"
+        result["execution"] = {"file_id": "F0", "line": start_line, "relation": relation}
+    if "launch_blocker" in anchor:
+        result["launch_blocker"] = anchor["launch_blocker"]
     if resource_links:
         programs = {fid for path in paths for fid in path.get("program_resource_ids", [])}
         result["resource_candidates"] = [
@@ -542,12 +561,15 @@ def assess(result, row, *, archived_response=None):
         assessment = {**assessment, "verdict": "UNKNOWN",
                       "explanation": "Cần thẩm định thêm vì bằng chứng chưa hỗ trợ kết luận của mô hình."}
     result["assessment"] = assessment
+    if row.get("check_review_proof"):
+        enforce_review_proof(row, result)
 
 
 def check_saved_assessment(result, row):
     checked = {"ollama_response": result["ollama_response"]}
     assess(checked, row)
-    audited = ("assessment", "warning_citation_added", "model_verdict", "evidence_validation", "evidence_selection")
+    audited = ("assessment", "warning_citation_added", "model_verdict", "evidence_validation", "evidence_selection",
+               "citation_audit", "explanation_origin")
     if any(checked.get(field) != result.get(field) for field in audited):
         raise ValueError("Kết quả không khớp phản hồi gốc của Qwen.")
     return checked
@@ -600,7 +622,7 @@ def score_reviews(items, results, labels):
             case["error"] = result["error"]
         else:
             case.update(model_verdict=checked["model_verdict"], evidence_validation=checked["evidence_validation"])
-            for field in ("warning_citation_added", "evidence_selection"):
+            for field in ("warning_citation_added", "evidence_selection", "citation_audit", "explanation_origin"):
                 if field in checked:
                     case[field] = checked[field]
         cases.append(case)
@@ -614,8 +636,24 @@ def score_reviews(items, results, labels):
             "path_selections_restored": path_selections_restored, "cases": cases}
 
 
-def write_summary(output, items, labels, reference_hash, anchors, **metadata):
+def write_summary(output, items, labels, reference_hash, anchors, *, comparison=None, **metadata):
     report = score_reviews(items, output / "llm", labels)
+    if comparison is not None:
+        by_issue = {case["issue_id"]: case for case in report["cases"]}
+        before_counts = Counter(entry["outcome"] for entry in comparison)
+        after_counts = Counter(by_issue[entry["issue_id"]]["outcome"] if entry["issue_id"] in by_issue
+                               else classification_outcome("UNKNOWN", entry["truth"]) for entry in comparison)
+        decisive = {"LIKELY_TP", "LIKELY_FP"}
+        metadata["comparison"] = {
+            "labels": {"warnings": len(comparison), "before": dict(before_counts), "after": dict(after_counts)},
+            "citations": {"before": summarize_proofs(entry["citation_audit"] for entry in comparison),
+                          "after": summarize_proofs(case.get("citation_audit") for case in report["cases"]
+                                                    if case["verdict"] in decisive)},
+            "by_case": [{**entry, "new_outcome": by_issue[entry["issue_id"]]["outcome"]
+                         if entry["issue_id"] in by_issue else classification_outcome("UNKNOWN", entry["truth"]),
+                         **({"new_citation_audit": by_issue[entry["issue_id"]].get("citation_audit")}
+                            if entry["issue_id"] in by_issue else {})} for entry in comparison],
+        }
     target = output / "summary.json"
     save_json(target, {"state": "COMPLETED", "reference_sha256": reference_hash,
                        "anchor_status": dict(anchors), "qwen": report, **metadata})
@@ -624,6 +662,7 @@ def write_summary(output, items, labels, reference_hash, anchors, **metadata):
 
 def run_focused_review(previous, out, archive, labels, label_hash, timeout, *, dry_run, refreshed=None, paired=False):
     manifest, evidence, raw, items, records = archive
+    previous_items = items
     evidence_hash = evidence["evidence_sha256"]
     if refreshed is not None:
         items, evidence_hash = refreshed
@@ -634,7 +673,8 @@ def run_focused_review(previous, out, archive, labels, label_hash, timeout, *, d
         if len(set(deferred)) != len(deferred) or any(issue not in items or issue in records for issue in deferred):
             raise ValueError("Danh sách ca thiếu bằng chứng của lượt cũ không khớp.")
         candidates = {**records, **{issue: {"assessment": {"verdict": "UNKNOWN"}} for issue in deferred}}
-    selected, plan = plan_focused_reviews(items, candidates, evidence_schema, use_evidence_ids=True, compare_all=paired)
+    selected, plan = plan_focused_reviews(items, candidates, evidence_schema, use_evidence_ids=True, compare_all=paired,
+                                          evidence_version=EVIDENCE_VERSION)
     if not selected:
         raise ValueError("Lượt cũ không có ca UNKNOWN đủ bằng chứng cho lượt rà soát tập trung.")
     config = {"model": manifest["model"], "options": manifest["options"], "analysis_id": manifest["analysis_id"],
@@ -649,6 +689,7 @@ def run_focused_review(previous, out, archive, labels, label_hash, timeout, *, d
             previous_case = candidates[issue]
             entry["previous_verdict"] = previous_case["assessment"]["verdict"]
             entry["previously_deferred"] = issue not in records
+            entry["static_evidence_changed"] = items[issue][0]["review_context"] != previous_items[issue][0]["review_context"]
             if issue not in selected:
                 continue
             row, request = selected[issue]
@@ -679,14 +720,23 @@ def run_focused_review(previous, out, archive, labels, label_hash, timeout, *, d
                   for row, _ in selected.values()}
         anchors = Counter(row["java_evidence"]["anchor_status"] for row, _ in selected.values())
         metadata = {"source": str(previous), "selected": len(selected)}
+        comparison = None
         if paired:
             metadata.update(reused_responses=len(reused), fresh_requests=len(selected) - len(reused),
                             before=dict(Counter(entry["previous_verdict"] for entry in plan)),
                             deferred_outcomes=dict(Counter("UNKNOWN_POS" if labels[entry["sample"]] else "UNKNOWN_NEG"
                                                            for entry in plan if not entry["selected"])))
+            comparison = [{"issue_id": entry["issue_id"], "sample": entry["sample"],
+                           "truth": labels[entry["sample"]],
+                           "outcome": classification_outcome(entry["previous_verdict"], labels[entry["sample"]]),
+                           "citation_audit": audit_proof(previous_items[entry["issue_id"]][0], records.get(entry["issue_id"], {})),
+                           "previously_deferred": entry["previously_deferred"],
+                           "evidence_gaps": entry.get("gap_details", []),
+                           "static_evidence_changed": entry["static_evidence_changed"],
+                           "request_changed": entry.get("request_changed", False)} for entry in plan]
         else:
             metadata["original_unknown"] = len(plan)
-        write_summary(out, selected, subset, label_hash, anchors, focused_review=metadata)
+        write_summary(out, selected, subset, label_hash, anchors, comparison=comparison, focused_review=metadata)
 
 
 def main():

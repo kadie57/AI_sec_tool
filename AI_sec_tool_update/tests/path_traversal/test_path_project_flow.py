@@ -720,6 +720,7 @@ class Example {
             }
         }
         new File(selected).exists(); // name_flow
+        new File(afterRemoval(selected)).exists(); // through_list
         selected = "fixed";
         new File(selected).exists(); // overwritten
 
@@ -733,6 +734,18 @@ class Example {
             }
         }
         new File(unrelated).exists(); // unrelated
+    }
+
+    static String afterRemoval(String input) {
+        String result = "fallback";
+        if (input != null) {
+            java.util.List<String> entries = new java.util.ArrayList<>();
+            entries.add("prefix");
+            entries.add(input);
+            entries.remove(0);
+            result = entries.get(0);
+        }
+        return result;
     }
 }
 """
@@ -765,6 +778,10 @@ public interface HttpServletRequest {
         self.assertEqual(origin, "possible_external_input_in_expression")
         self.assertTrue({"http_header_names", "header_name_element", "header_name_values_guard",
                          "header_name_selected_assignment", "header_name_loop_exit"} <= {fact[-1] for fact in facts})
+        origin, facts = origins["through_list"]
+        self.assertEqual(origin, "possible_external_input_in_expression")
+        self.assertTrue({"http_header_names", "list_remove_index", "list_get_by_index",
+                         "helper_return"} <= {fact[-1] for fact in facts})
         self.assertEqual(origins["overwritten"][0], "fixed_value")
         self.assertEqual(origins["unrelated"][0], "unknown")
 

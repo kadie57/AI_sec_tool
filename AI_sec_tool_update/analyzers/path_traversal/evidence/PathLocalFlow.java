@@ -244,6 +244,10 @@ final class PathLocalFlow {
             || role.startsWith("actual_argument_") || role.equals("verified_helper_call") || role.equals("helper_return");
     }
 
+    private static boolean headerNameRouteFact(Fact fact) {
+        return fact.role().equals("http_header_names") || fact.role().startsWith("header_name_");
+    }
+
     private static Value join(Value first, Value second) {
         var origin = first.origin == second.origin ? first.origin : Origin.UNKNOWN;
         var commonValue = Objects.equals(first.literal, second.literal) ? first.literal : null;
@@ -278,6 +282,17 @@ final class PathLocalFlow {
             if (parameterValue(input) && !externalScalar(fallback.origin)) {
                 origin = Origin.POSSIBLE_EXTERNAL_INPUT_IN_EXPRESSION;
                 input.facts.stream().filter(PathLocalFlow::parameterRouteFact).forEach(sharedFacts::add);
+            }
+            if (!externalScalar(fallback.origin) && input.facts.stream().anyMatch(
+                    fact -> fact.role().equals("header_name_selected_assignment"))) {
+                // Retain the input branch's carrier and collection access; exclusions are branch-local.
+                origin = Origin.POSSIBLE_EXTERNAL_INPUT_IN_EXPRESSION;
+                input.facts.stream().filter(fact -> headerNameRouteFact(fact)
+                    || LIST_ALTERNATIVE_FACTS.contains(fact.role())
+                    || HELPER_DECISION_FACTS.contains(fact.role())
+                    || fact.role().startsWith("actual_argument_")
+                    || Set.of("local_list_created", "helper_return", "verified_helper_call").contains(fact.role()))
+                    .forEach(sharedFacts::add);
             }
         }
         return new Value(origin, commonValue, intersection(first.sites, second.sites), union(first.lines, second.lines),
@@ -317,7 +332,7 @@ final class PathLocalFlow {
                 ordered = ordered.sorted(Comparator.comparingInt(item -> {
                     var role = item.role();
                     if (role.startsWith("path_boundary_") || role.equals(URI_COMPONENT)
-                            || (headerNameRoute && (role.startsWith("header_name_") || role.equals("http_header_names")))) return -1;
+                            || (headerNameRoute && (headerNameRouteFact(item) || role.startsWith("list_")))) return -1;
                     return (parameterRoute && parameterRouteFact(item)) || DISPATCH_FACTS.contains(role)
                         || role.startsWith("actual_argument_") || role.equals("helper_return") ? 0 : 1;
                 }));

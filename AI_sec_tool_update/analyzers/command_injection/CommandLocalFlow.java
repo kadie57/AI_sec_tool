@@ -29,6 +29,7 @@ final class CommandLocalFlow {
     private record ResourceValue(ResourceStage stage, Set<String> files) {
         ResourceValue advance(ResourceStage next) { return new ResourceValue(next, files); }
     }
+    private record ReturnAlternatives(List<Value> values) {}
 
     record Value(Object data, Set<TreePath> sources, Set<TreePath> steps,
                  Set<PathFactoryDispatch.Location> externalSteps) {
@@ -49,6 +50,10 @@ final class CommandLocalFlow {
         }
 
         Value withSteps(Set<TreePath> evidence) {
+            if (data instanceof ReturnAlternatives alternatives) {
+                return withData(new ReturnAlternatives(alternatives.values().stream()
+                    .map(value -> value.withSteps(evidence)).toList()));
+            }
             return known() ? new Value(data, sources, union(steps, evidence), externalSteps) : this;
         }
 
@@ -235,9 +240,9 @@ final class CommandLocalFlow {
                 copy.conditions.add(new Condition(condition, taken));
                 copy.constrainedEnvironment |= checksInputText(condition, state);
             }
-            refineNullCheck(condition, copy, taken);
+            boolean nullRefined = refineNullCheck(condition, copy, taken);
             refineQueryOffset(condition, copy, taken);
-            copy.guards.add(value.data() instanceof Boolean ? value.steps() : Set.of());
+            copy.guards.add(value.data() instanceof Boolean ? value.steps() : nullRefined ? Set.of(condition) : Set.of());
             result.add(copy);
         }
         return result;
@@ -322,21 +327,22 @@ final class CommandLocalFlow {
         return null;
     }
 
-    private void refineNullCheck(TreePath condition, State state, boolean taken) {
+    private boolean refineNullCheck(TreePath condition, State state, boolean taken) {
         var path = unwrap(condition);
         if (!(path.getLeaf() instanceof BinaryTree check)
-                || (check.getKind() != Tree.Kind.EQUAL_TO && check.getKind() != Tree.Kind.NOT_EQUAL_TO)) return;
+                || (check.getKind() != Tree.Kind.EQUAL_TO && check.getKind() != Tree.Kind.NOT_EQUAL_TO)) return false;
         var left = unwrap(child(path, check.getLeftOperand()));
         var right = unwrap(child(path, check.getRightOperand()));
         var variable = left.getLeaf().getKind() == Tree.Kind.NULL_LITERAL ? right
             : right.getLeaf().getKind() == Tree.Kind.NULL_LITERAL ? left : null;
-        if (variable == null || !(variable.getLeaf() instanceof IdentifierTree)) return;
+        if (variable == null || !(variable.getLeaf() instanceof IdentifierTree)) return false;
         var symbol = trees.getElement(variable);
         var current = state.variables.get(symbol);
-        if (current == null || !(current.data() instanceof InputText text) || !text.nullable()) return;
+        if (current == null || !(current.data() instanceof InputText text) || !text.nullable()) return false;
         boolean isNull = taken == (check.getKind() == Tree.Kind.EQUAL_TO);
         state.variables.put(symbol, isNull ? Value.of(null, condition)
                             : current.withData(text.nonNull()).at(condition));
+        return true;
     }
 
     private List<State> step(TreePath path, List<State> states, List<Value> returns, int depth) {
@@ -403,12 +409,20 @@ final class CommandLocalFlow {
             return List.of();
         }
         if (tree instanceof ThrowTree) return List.of();
+        if (tree instanceof VariableTree variable) {
+            return assignLocals(states, trees.getElement(path), variable.getInitializer(), path, depth);
+        }
+        if (tree instanceof ExpressionStatementTree statement
+                && statement.getExpression() instanceof AssignmentTree assignment
+                && assignment.getVariable() instanceof IdentifierTree) {
+            var expression = child(path, assignment);
+            var target = trees.getElement(child(expression, assignment.getVariable()));
+            if (target != null && (target.getKind() == ElementKind.LOCAL_VARIABLE || target.getKind() == ElementKind.PARAMETER)) {
+                return assignLocals(states, target, assignment.getExpression(), expression, depth);
+            }
+        }
         for (var state : states) {
-            if (tree instanceof VariableTree variable) {
-                var initial = variable.getInitializer() == null ? Value.unknown()
-                    : value(child(path, variable.getInitializer()), state, depth).at(path);
-                state.assign(trees.getElement(path), initial);
-            } else if (tree instanceof ExpressionStatementTree expression) {
+            if (tree instanceof ExpressionStatementTree expression) {
                 value(child(path, expression.getExpression()), state, depth);
             } else if (!(tree instanceof EmptyStatementTree)) {
                 state.forget();
@@ -416,6 +430,25 @@ final class CommandLocalFlow {
             }
         }
         return states;
+    }
+
+    private List<State> assignLocals(List<State> states, Element target, ExpressionTree expression,
+                                    TreePath path, int depth) {
+        var resulting = new ArrayList<State>();
+        for (var state : states) {
+            var assigned = expression == null ? Value.unknown() : value(child(path, expression), state, depth).at(path);
+            if (assigned.data() instanceof ReturnAlternatives alternatives) {
+                for (var option : alternatives.values()) {
+                    var copy = state.copy();
+                    copy.assign(target, option);
+                    resulting.add(copy);
+                }
+            } else {
+                state.assign(target, assigned);
+                resulting.add(state);
+            }
+        }
+        return resulting.size() <= MAX_STATES ? resulting : List.of(new State());
     }
 
     private boolean hasLoopJump(StatementTree body) {
@@ -627,6 +660,7 @@ final class CommandLocalFlow {
     }
 
     private boolean knownNullability(Value value) {
+        if (value.data() instanceof ReturnAlternatives) return false;
         if (value.data() instanceof ResourceValue resource) {
             return resource.stage() != ResourceStage.URL && resource.stage() != ResourceStage.FILE;
         }
@@ -904,7 +938,8 @@ final class CommandLocalFlow {
             }
             if (owner.equals("java.util.Enumeration") && (receiver.data() == Input.NAMES || receiver.data() == Input.HEADERS)
                     && name.equals("nextElement") && type(path, "java.lang.String")) {
-                return receiver.withData(new InputText("", receiver.data() == Input.HEADERS)).at(path);
+                boolean header = receiver.data() == Input.HEADERS;
+                return receiver.withData(new InputText("", header, header ? "" : null)).at(path);
             }
             if (owner.equals("java.lang.String") && name.equals("charAt") && receiver.data() instanceof String text
                     && args.size() == 1 && args.get(0).value().data() instanceof Integer i && 0 <= i && i < text.length()) {
@@ -919,7 +954,8 @@ final class CommandLocalFlow {
             }
             if (owner.equals("java.net.URLDecoder") && name.equals("decode") && !args.isEmpty()) {
                 var encoded = args.get(0).value();
-                if (encoded.data() instanceof InputText text && text.query() != null && text.query().key() != null
+                if (encoded.data() instanceof InputText text
+                        && ("".equals(text.environmentPrefix()) || (text.query() != null && text.query().key() != null))
                         && args.size() == 2 && args.get(1).value().data() instanceof String charset
                         && "UTF-8".equalsIgnoreCase(charset)
                         && method.getParameters().get(1).asType().toString().equals("java.lang.String")) {
@@ -1084,6 +1120,14 @@ final class CommandLocalFlow {
     }
 
     private Value mergeReturns(List<Value> results, TreePath location) {
+        // Preserve constant and input-derived return alternatives instead of proving either for the whole helper.
+        var alternatives = results.stream().flatMap(value -> value.data() instanceof ReturnAlternatives split
+            ? split.values().stream() : java.util.stream.Stream.of(value)).toList();
+        if (alternatives.size() <= MAX_STATES && alternatives.stream().anyMatch(this::fixedText)
+                && alternatives.stream().anyMatch(this::inputText)
+                && alternatives.stream().allMatch(value -> fixedText(value) || inputText(value))) {
+            return Value.of(new ReturnAlternatives(alternatives), location).at(location);
+        }
         var summary = results.get(0);
         for (int i = 1; i < results.size(); i++) {
             var result = results.get(i);
