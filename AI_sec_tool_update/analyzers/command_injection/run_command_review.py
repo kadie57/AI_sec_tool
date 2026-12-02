@@ -23,9 +23,11 @@ from .command_evidence_ids import (
 )
 from .command_focused_review import load_focused_run, plan_focused_reviews
 from .command_path_review import add_citation_guidance, validate_paths, verified_child_uses
+from .command_project_flow import candidate_context, prepare_project_flows
 from .command_replay import classification_outcome, replay_reviews
 from .command_retry import load_saved_run, retry_saved_reviews
 from .command_review_proof import audit_proof, enforce_review_proof, summarize_proofs
+from .command_source_proposals import attach_verified_paths, merge_verified_paths, verify_candidate
 from .command_support import (
     ENV_NAME, SCRIPT_PATH, bind_child_environment, load_support, one_token_resource, resource_consumer_candidates,
     select_support, stage_factory_properties, stage_support,
@@ -341,7 +343,8 @@ def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=N
                 trace = run_command(["java", "-Xmx384m", "-XX:-UsePerfData",
                                      f"-Dcommand.valueEvidence={str(value_evidence).lower()}",
                                      "-cp", str(classes), "CommandEvidenceProbe", str(snapshot),
-                                     jars, str(sources), str(properties), str(resources), *helper_paths],
+                                     jars, str(sources), str(properties), str(resources),
+                                     *(path for path in helper_paths if path != name)],
                                     output / f"java-{index:04d}.log", 60, cwd=stage)
                 cache[name] = parse_sites(trace, len(source["lines"]), support)
             errors, sites = cache[name]
@@ -354,9 +357,63 @@ def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=N
                     row["helpers"] = helpers
                 if links:
                     row["resource_links"] = links
+    return write_evidence(rows, output)
+
+
+def write_evidence(rows, output):
     evidence = output / "command_evidence.jsonl"
     evidence.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows.values()), encoding="utf-8")
     return evidence
+
+
+def verify_joern_proposals(rows, output, source_hashes, classpath, support):
+    work = {
+        issue: [(operand, candidate) for operand in row["joern"]["operands"] for candidate in operand["candidates"]
+                if "proposal_id" in candidate["source"]]
+        for issue, row in rows.items()
+    }
+    proof_rows = {issue: {key: rows[issue][key] for key in ("alert", "source", "scanner_api")}
+                  for issue, trials in work.items() if trials}
+    if proof_rows:
+        needed = {candidate["source"]["definition"]["path"] for trials in work.values() for _, candidate in trials}
+        needed.update(node["path"] for trials in work.values() for _, candidate in trials for node in candidate["nodes"])
+        added = {}
+        project = output / "project"
+        for path in sorted(needed - support.keys()):
+            if path in source_hashes:
+                code = (project / path).read_text(encoding="utf-8")
+                added[path] = {"path": path, "sha256": source_hashes[path], "lines": code.splitlines(), "java": True}
+        prepare_evidence(proof_rows, output / "java-recheck", classpath, value_evidence=True, support=support | added)
+
+    counts, cases, additions = Counter(), {}, Counter()
+    for issue, proof_row in proof_rows.items():
+        helpers = proof_row.setdefault("helpers", [])
+        proof_row["review_context"] = contextual_evidence(proof_row["java_evidence"], helpers,
+                                                         proof_row.get("resource_links", []))
+        decisions, eligible = [], []
+        for operand, candidate in work[issue]:
+            status, proofs = verify_candidate(proof_row, operand, candidate)
+            candidate["verification_status"] = status
+            counts[status] += 1
+            eligible.extend(proofs)
+            decisions.append({"proposal_id": candidate["source"]["proposal_id"], "status": status,
+                              "api_line": operand["api_line"], "joern_argument_index": operand["joern_argument_index"]})
+        cases[issue] = decisions
+        if eligible:
+            original = rows[issue]
+            baseline = contextual_evidence(original["java_evidence"], original.get("helpers", ()),
+                                           original.get("resource_links", []))
+            baseline_count = len(baseline["paths"])
+            merge_verified_paths(original, proof_row, eligible)
+            attach_verified_paths(original, baseline)
+            additions[issue] = len(baseline["paths"]) - baseline_count
+
+    checks = {"candidate_paths": sum(counts.values()), "statuses": dict(counts), "cases": cases,
+              "warnings_with_eligible_evidence": sum(bool(row.get("verified_proposal_paths")) for row in rows.values()),
+              "added_verified_paths": sum(additions.values()),
+              "warnings_with_added_verified_paths": sum(n > 0 for n in additions.values())}
+    save_json(output / "proposal-checks.json", checks)
+    return checks
 
 
 def compact_conditions(alternatives):
@@ -480,15 +537,18 @@ def command_schema(row):
     return COMMAND_SCHEMA
 
 
-def plan_requests(rows, evidence_layout="baseline", *, show_guidance=True):
+def plan_requests(rows, evidence_layout="baseline", *, show_guidance=True, include_joern_summary=True):
     items = {}
     for issue_id, row in rows.items():
         helpers = row.get("helpers", [])
         payload = {key: row[key] for key in ("alert", "scanner_api", "java_evidence")}
         java = payload["java_evidence"]
         context = contextual_evidence(java, helpers, row.get("resource_links", []))
+        attach_verified_paths(row, context)
         if show_guidance:
             add_citation_guidance(context, (row["source"], *helpers))
+        if include_joern_summary and "joern" in row:
+            payload["joern"] = candidate_context(row, context["paths"])
         if evidence_layout == CONTEXTUAL_LAYOUT:
             payload["command_context"] = context
         payload["java_evidence"] = {**java, "anchors": [{k: v for k, v in site.items()
@@ -522,6 +582,7 @@ def assess(result, row, *, archived_response=None):
         result["evidence_selection"] = {"evidence_ids": submitted["evidence_ids"], "path_ids": response["path_ids"]}
     elif not replay and set(response) != set(SCHEMA_ORDER):
         raise ValueError("Invalid JSON fields")
+    joern_citations = response.pop("joern_citations", []) if using_ids else []
     standard = {key: value for key, value in response.items() if key != "path_ids"}
     if evidence_issue:
         standard["verdict"] = "UNKNOWN"
@@ -563,13 +624,20 @@ def assess(result, row, *, archived_response=None):
     result["assessment"] = assessment
     if row.get("check_review_proof"):
         enforce_review_proof(row, result)
+    if joern_citations:
+        validated = validate({"verdict": "UNKNOWN", "explanation": assessment["explanation"],
+                              "citations": joern_citations}, row)["citations"]
+        result["joern_citations"] = validated
+        # Contextual references can be displayed after the Java proof has been checked.
+        assessment["citations"] = list({(ref["file_id"], ref["line"]): ref
+                                        for ref in (*assessment["citations"], *validated)}.values())
 
 
 def check_saved_assessment(result, row):
     checked = {"ollama_response": result["ollama_response"]}
     assess(checked, row)
     audited = ("assessment", "warning_citation_added", "model_verdict", "evidence_validation", "evidence_selection",
-               "citation_audit", "explanation_origin")
+               "citation_audit", "explanation_origin", "joern_citations")
     if any(checked.get(field) != result.get(field) for field in audited):
         raise ValueError("Kết quả không khớp phản hồi gốc của Qwen.")
     return checked
@@ -622,7 +690,8 @@ def score_reviews(items, results, labels):
             case["error"] = result["error"]
         else:
             case.update(model_verdict=checked["model_verdict"], evidence_validation=checked["evidence_validation"])
-            for field in ("warning_citation_added", "evidence_selection", "citation_audit", "explanation_origin"):
+            for field in ("warning_citation_added", "evidence_selection", "citation_audit", "explanation_origin",
+                          "joern_citations"):
                 if field in checked:
                     case[field] = checked[field]
         cases.append(case)
@@ -689,7 +758,9 @@ def run_focused_review(previous, out, archive, labels, label_hash, timeout, *, d
             previous_case = candidates[issue]
             entry["previous_verdict"] = previous_case["assessment"]["verdict"]
             entry["previously_deferred"] = issue not in records
-            entry["static_evidence_changed"] = items[issue][0]["review_context"] != previous_items[issue][0]["review_context"]
+            current_row, saved_row = items[issue][0], previous_items[issue][0]
+            entry["static_evidence_changed"] = any(current_row.get(key) != saved_row.get(key)
+                                                   for key in ("review_context", "joern"))
             if issue not in selected:
                 continue
             row, request = selected[issue]
@@ -748,6 +819,11 @@ def main():
     dependencies.add_argument("--classpath-plan", type=Path, help="Dùng classpath đã khóa hash từ plan.json.")
     parser.add_argument("--benchmark-root", type=Path, help="Kho Git BenchmarkJava chứa commit trong manifest để lấy mã helper.")
     parser.add_argument("--reference", type=Path, help="Nhãn OWASP dành riêng cho bước chấm điểm.")
+    parser.add_argument("--joern-image-id", help="Ảnh Joern cục bộ đã khóa bằng sha256 để tìm đường tới đối số tiến trình.")
+    proposals = parser.add_mutually_exclusive_group()
+    proposals.add_argument("--propose-sources", action="store_true", help="Lưu danh mục nguồn chưa rõ để Qwen thẩm định riêng.")
+    proposals.add_argument("--source-labels", type=Path, help="Dùng nhãn nguồn Qwen đã lưu cho đúng danh mục và snapshot.")
+    parser.add_argument("--source-model-digest", help="Digest Ollama cho đề xuất nguồn khi không có lượt đối chiếu.")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true", help="Dựng yêu cầu hoặc xem trước lượt chạy lại, không gọi Qwen.")
     execution = parser.add_mutually_exclusive_group()
@@ -769,6 +845,10 @@ def main():
         parser.error("--replay-from đã chấm offline và không dùng cùng --dry-run")
     if args.compare_from and not args.benchmark_root:
         parser.error("--compare-from cần --benchmark-root để dựng lại bằng chứng trên commit đã khóa")
+    if args.joern_image_id and (args.retry_from or args.replay_from):
+        parser.error("--joern-image-id cần dựng yêu cầu mới từ bằng chứng tĩnh")
+    if (args.propose_sources or args.source_labels) and not args.joern_image_id:
+        parser.error("Đề xuất nguồn cần --joern-image-id")
     collection, source_root, out = (path.resolve() for path in (args.from_run, args.source_root, args.out))
     roots = [collection, source_root]
     if args.benchmark_root:
@@ -780,6 +860,8 @@ def main():
     review_source = args.compare_from or args.review_from
     if review_source:
         roots.append(review_source.resolve())
+    if args.source_labels:
+        roots.append(args.source_labels.resolve())
     if any(out.is_relative_to(root) for root in roots):
         raise ValueError("Lưu lượt chạy mới bên ngoài thư mục dữ liệu đầu vào.")
     scan, rows, hashes = load_collection(collection, source_root)
@@ -795,7 +877,7 @@ def main():
             archive = load_saved_run(previous, rows, hashes, scan["analysis_id"], label_hash, plan_requests, VERSION)
         else:
             raise ValueError("--compare-from cần thư mục của một lượt rà soát tập trung đã hoàn thành.")
-        if not args.benchmark_root:
+        if not args.benchmark_root and not args.joern_image_id:
             run_focused_review(previous, out, archive, labels, label_hash, args.timeout, dry_run=args.dry_run)
             return
     if args.retry_from:
@@ -806,6 +888,15 @@ def main():
             counts = Counter(row["java_evidence"]["anchor_status"] for row, _ in items.values())
             write_summary(out, items, labels, label_hash, counts, retry=retry)
         return
+    source_model_digest = args.source_model_digest
+    if args.propose_sources or args.source_labels:
+        if archive is not None:
+            archived_digest = archive[0]["model_digest"]
+            if source_model_digest is not None and source_model_digest != archived_digest:
+                parser.error("--source-model-digest phải khớp lượt đối chiếu")
+            source_model_digest = archived_digest
+        if not source_model_digest or not re.fullmatch(r"[a-f0-9]{64}", source_model_digest):
+            parser.error("Cần digest model từ lượt đối chiếu hoặc --source-model-digest")
     frozen = read(args.classpath_plan)["support_classpath"] if args.classpath_plan else None
     classpath = java_dependencies([Path(entry["path"]) for entry in frozen] if frozen is not None else args.java_classpath)
     if frozen is not None and classpath != frozen:
@@ -814,6 +905,17 @@ def main():
     out.mkdir()
     layout = CONTEXTUAL_LAYOUT if archive is not None else args.evidence_layout
     evidence = prepare_evidence(rows, out / "evidence", classpath, value_evidence=True, support=support)
+    joern = None
+    if args.joern_image_id:
+        graph_output = evidence.parent / "joern"
+        joern = prepare_project_flows(rows, source_root, scan["source_hashes"], classpath, support,
+                                      graph_output, args.joern_image_id, propose_sources=args.propose_sources,
+                                      proposal_labels=args.source_labels, model_digest=source_model_digest)
+        if args.source_labels:
+            checks = verify_joern_proposals(rows, graph_output, scan["source_hashes"], classpath, support)
+            joern["source_proposals"]["verification"] = {key: value for key, value in checks.items() if key != "cases"}
+            save_json(graph_output / "summary.json", joern)
+        write_evidence(rows, evidence.parent)
     counts = Counter(row["java_evidence"]["anchor_status"] for row in rows.values())
     config = {"model": MODEL, "options": OPTIONS, "analysis_id": scan["analysis_id"],
               "prompt_sha256": digest(PROMPT), "schema_sha256": digest(COMMAND_SCHEMA),
@@ -833,6 +935,7 @@ def main():
             "string_exec_resource_paths": {name: file["launch_path"] for name, file in support.items()
                                            if one_token_resource(file.get("launch_path"))}} if support else {}),
         "issue_count": len(rows), "anchor_status": dict(counts),
+        **({"joern": joern} if joern is not None else {}),
         "scope": "Typed JVM APIs and same-scope context, with ProcessBuilder starts as candidates.",
     })
     print(f"CWE-78: {len(rows)} cảnh báo, trạng thái điểm neo {dict(counts)}.", flush=True)

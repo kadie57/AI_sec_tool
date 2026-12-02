@@ -9,6 +9,8 @@ from .command_path_review import CONTROL_EFFECTS, INDEPENDENT_ORIGINS, coordinat
 READ_STEP = re.compile(r"\.\s*(?:get|charAt)\s*\(")
 VALUE_STEP = re.compile(r"(?<![!=<>])=(?!=)|\breturn\b|\.\s*(?:add|put|remove|decode|decodeBase64|encodeBase64)\s*\(")
 COMMAND_EFFECTS = CONTROL_EFFECTS | {"command_text"}
+VALUE_CHECK_ROLES = ("list_removal", "element_read", "branch_condition", "literal_return",
+                     "literal_assignment", "reaching_read", "program_lookup", "value_determination")
 EFFECT_DESCRIPTION = {"program_selection": "chọn chương trình", "interpreter_text": "nội dung trình thông dịch",
                       "environment": "môi trường tiến trình"}
 
@@ -170,6 +172,76 @@ def explain_gap(gap):
     known = f"Nguồn đã xác minh tại {source}. " if source else ""
     operand = f"Đối số {gap['operand']}. " if "operand" in gap else ""
     return prefix + operand + known + GAP_DESCRIPTION.get(gap["reason"], gap["reason"])
+
+
+def value_check_refs(cards, *, limit=4):
+    refs = {}
+    for role in VALUE_CHECK_ROLES:
+        for card in cards:
+            for ref in card["references"].get(role, []):
+                refs.setdefault(coordinate(ref), ref)
+    return list(refs.values())[:limit]
+
+
+def diagnose_unknown(row, result):
+    if result.get("assessment", {}).get("verdict") != "UNKNOWN" or "review_context" not in row:
+        return None
+    validation = result["evidence_validation"]
+    reason = validation["reason"]
+    context = row["review_context"]
+    by_id = {path["path_id"]: path for path in context["paths"]}
+    evidence = row.get("evidence_cards", {})
+    ids = result.get("evidence_selection", {}).get("evidence_ids", [])
+    cards = [evidence[key] for key in ids if key in evidence and evidence[key].get("path_id") in by_id]
+    selected = {card["path_id"] for card in cards}
+    gaps = evidence_gaps(row)
+    relevant = [gap for gap in gaps if not selected or gap.get("path_id") in selected or "path_id" not in gap]
+    if not relevant:
+        relevant = gaps
+
+    verified = []
+    explanations = []
+    command_first = sorted(cards, key=lambda card: card["operand"] not in COMMAND_EFFECTS)
+    for card in command_first[:2]:
+        path = by_id[card["path_id"]]
+        refs = card["references"]
+        operand = refs.get("operand", [])
+        start = refs.get("process_start", [])
+        value = value_check_refs([card], limit=3)
+        if not value and path["Source"]:
+            value = path["Source"][:2]
+        verified.append({"path_id": path["path_id"], "value_origin": path["value_origin"],
+                         "value_references": value, "operand_references": operand,
+                         "start_references": start})
+        if value and operand:
+            origin = {"fixed_text": "giá trị cố định", "pinned_program": "chương trình từ tài nguyên đã xác minh",
+                      "process_configuration": "giá trị cấu hình tiến trình"}.get(path["value_origin"], "nguồn và giá trị")
+            where = ", ".join(map(location_text, value))
+            text = f"Java xác minh {origin} tại {where}, tới đối số {location_text(operand[0])}"
+            if start and start[0] != operand[0]:
+                text += f" và điểm thực thi {location_text(start[0])}"
+            explanations.append(text + ".")
+
+    all_independent = bool(by_id) and not context.get("omitted_value_paths") and all(
+        path["value_origin"] in INDEPENDENT_ORIGINS for path in by_id.values())
+    missing_roles = validation.get("missing_roles", [])
+    if relevant or missing_roles:
+        status = "missing_evidence"
+        details = [explain_gap(gap) for gap in relevant[:3]]
+        if missing_roles:
+            details.append("Thiếu dòng cho các vai trò " + ", ".join(missing_roles) + ".")
+        explanation = " ".join(details)
+    elif all_independent and explanations and reason == "model_abstained":
+        status = "model_abstained_on_verified_value"
+        explanation = "Qwen giữ UNKNOWN sau khi chọn các thẻ Java về giá trị độc lập với HTTP."
+    elif all_independent and explanations and reason == "positive_without_confirmed_input_path":
+        status = "model_conflicts_with_verified_value"
+        explanation = "Qwen chọn LIKELY_TP từ thẻ về giá trị độc lập với HTTP. Bộ kiểm tra giữ UNKNOWN."
+    else:
+        status = "review_unresolved"
+        explanation = REVIEW_DESCRIPTION.get(reason, result["assessment"]["explanation"])
+    return {"status": status, "reason": reason, "verified_paths": verified, "gaps": relevant,
+            "missing_roles": missing_roles, "explanation": " ".join([*explanations, explanation])}
 
 
 def explain_review(row, result):

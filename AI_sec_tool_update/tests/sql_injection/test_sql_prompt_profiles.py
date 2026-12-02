@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from analyzers.sql_injection.sql_llm_experiment import configuration, plan, read, run
+from analyzers.sql_injection.sql_llm_experiment import IRIS_CONTEXTUAL_VI_PROFILE, configuration, plan, read, run
 
 
 class SqlPromptProfilesTest(unittest.TestCase):
@@ -45,3 +45,13 @@ class SqlPromptProfilesTest(unittest.TestCase):
         manifest = read(output / "manifest.json")
         self.assertEqual(manifest["prompt_profile"], "iris-contextual")
         self.assertEqual(manifest["request_version"], 3)
+
+    def test_vietnamese_profile_preserves_iris_evidence_and_schema(self):
+        _, original = plan(self.input, path_snippets=True, prompt_profile="iris-contextual")["example"]
+        items = plan(self.input, path_snippets=True, prompt_profile=IRIS_CONTEXTUAL_VI_PROFILE)
+        _, vietnamese = items["example"]
+        self.assertEqual({key for key in original if original[key] != vietnamese[key]}, {"system"})
+        self.assertIn("Viết toàn bộ trường explanation bằng tiếng Việt", vietnamese["system"])
+        output = self.directory / "vietnamese"
+        run(items, output, timeout=1, dry_run=True, prompt_profile=IRIS_CONTEXTUAL_VI_PROFILE)
+        self.assertEqual(read(output / "manifest.json")["prompt_profile"], IRIS_CONTEXTUAL_VI_PROFILE)

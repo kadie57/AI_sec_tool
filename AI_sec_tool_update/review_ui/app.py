@@ -12,6 +12,7 @@ from analyzers.path_traversal.evidence.path_citation_audit import ROLE_LABELS
 
 from . import human_reviews as review
 from . import run_data as data
+from . import web_scan
 
 
 def create_app(runs_root=None, reviews_db=None):
@@ -45,15 +46,16 @@ def create_app(runs_root=None, reviews_db=None):
 
     @app.get("/")
     def index():
-        runs = data.list_runs(root)
+        runs = sorted([*data.list_runs(root), *web_scan.live_history(root)],
+                      key=lambda run: (run["updated"], run["name"]), reverse=True)
         cwe = request.args.get("cwe", "")
         query = request.args.get("q", "").strip()
-        visible = [run for run in runs if (not cwe or run["cwe"] == cwe)
-                   and (not query or query.casefold() in run["name"].casefold())]
+        visible = [run for run in runs if (not cwe or cwe in run.get("categories", [run["cwe"]]))
+                   and (not query or query.casefold() in (run["name"] + " " + run.get("display", "")).casefold())]
+        complete = sum(run.get("done", run["saved"] == run["total"]) for run in runs)
         return render_template("index.html", runs=visible, cwe=cwe, query=query,
                                categories=data.CATEGORIES, all_count=len(runs),
-                               complete=sum(run["saved"] == run["total"] for run in runs),
-                               incomplete=sum(run["saved"] < run["total"] for run in runs))
+                               complete=complete, incomplete=len(runs) - complete)
 
     @app.route("/runs/<path:name>", methods=["GET", "POST"])
     def run_detail(name):
@@ -144,6 +146,7 @@ def create_app(runs_root=None, reviews_db=None):
                      "Cache-Control": "no-store"},
         )
 
+    web_scan.register(app, root)
     return app
 
 

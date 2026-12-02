@@ -151,6 +151,24 @@ td:first-child { overflow-wrap: anywhere; }
 .table-progress strong { font-size: .875rem; font-variant-numeric: tabular-nums; }
 .date { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; font-size: .875rem; }
 .empty { color: var(--muted); padding: 1.15rem; }
+.scan-primary { background: var(--teal); color: #fff; border: 1px solid var(--teal); border-radius: .45rem; padding: .6rem .9rem; font-weight: 650; text-decoration: none; }
+.scan-primary:hover { background: #004f4d; color: #fff; }
+.scan-primary:disabled { opacity: .55; cursor: default; }
+.scan-form { display: grid; gap: .6rem; max-width: 43rem; padding: 1.2rem; }
+.scan-form label { font-weight: 650; }
+.scan-form input:not([type=hidden]), .scan-form select { min-height: 2.6rem; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: .42rem; background: var(--surface); color: var(--ink); }
+.scan-form p, .scan-status p, .scan-alerts details p { margin: .2rem 0 .55rem; }
+.scan-status { padding: 1rem 1.15rem; margin-block-end: 1rem; }
+.scan-status progress { margin: .7rem 0; }
+.scan-provenance { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .85rem; margin: .6rem 0 0; overflow-wrap: anywhere; }
+.scan-provenance dt { color: var(--muted); }
+.scan-provenance dd { margin: 0; }
+.scan-error { color: #971e1e; }
+.scan-form-message { margin-inline: 1.15rem; }
+.scan-alerts td { vertical-align: top; }
+.scan-alerts code { overflow-wrap: anywhere; }
+.scan-result { min-width: 8rem; max-width: 30rem; margin: .35rem 0 0; }
+.scan-result ul { padding-inline-start: 1.15rem; }
 
 .comparison { margin-bottom: 1.2rem; }
 .comparison select { max-width: min(100%, 27rem); }

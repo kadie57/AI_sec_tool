@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ run.meta.source_name }}{% endblock %}
+{% block scripts %}<script defer src="{{ url_for('static', filename='scan.js') }}"></script>{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h1>{{ run.meta.source_name }}</h1><p>{{ run.name }}</p></div></div>
+<div id="scan-view" data-progress-url="{{ url_for('scan.progress', name=run.name) }}">
+  {% include "scan_content.html" %}
+</div>
+{% endblock %}

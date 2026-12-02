@@ -5,6 +5,7 @@
     <h1>Các lượt phân tích</h1>
     <p>Tra cứu cảnh báo SonarQube, bằng chứng và nhận định Qwen đã lưu.</p>
   </div>
+  <a class="scan-primary" href="{{ url_for('scan.new') }}">Quét mã nguồn mới</a>
 </div>
 
 <div class="stats" aria-label="Tổng quan lượt phân tích">
@@ -36,13 +37,18 @@
       <tbody>
       {% for run in runs %}
       <tr>
+        {% if run.live %}
+        <td><a class="run-link" href="{{ url_for('scan.detail', name=run.name) }}">{{ run.display }}</a><br><small class="muted">{{ run.name }}</small></td>
+        <td>{% for id in run.categories %}<span class="category cwe-{{ id }}">{{ categories[id] }}</span>{% else %}<span class="muted">—</span>{% endfor %}</td>
+        {% else %}
         <td><a class="run-link" href="{{ url_for('run_detail', name=run.name) }}">{{ run.name }}</a>
           {% if run.citation_review %}<br><small class="muted">Rà dẫn chứng</small>{% endif %}
         </td>
         <td><span class="category cwe-{{ run.cwe }}">{{ run.category }}</span></td>
+        {% endif %}
         <td>
           <div class="table-progress"><strong>{{ run.saved }} / {{ run.total }}</strong>
-            <progress value="{{ run.saved }}" max="{{ run.total }}" aria-label="Ca có kết quả lưu"></progress>
+            {% if run.total %}<progress value="{{ run.saved }}" max="{{ run.total }}" aria-label="Ca có kết quả lưu"></progress>{% endif %}
           </div>
         </td>
         <td class="date">{{ run.updated | local_time }}</td>

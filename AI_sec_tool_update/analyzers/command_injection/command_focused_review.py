@@ -10,8 +10,10 @@ from common.ollama_review import MODEL, OPTIONS, digest, read, read_results, ser
 from .command_evidence_ids import (
     EVIDENCE_PROFILE, EVIDENCE_PROMPT, EVIDENCE_VERSION, LEGACY_EVIDENCE_PROMPT, build_evidence, evidence_schema,
 )
+from .command_joern_cards import joern_cards, joern_status, source_view
 from .command_path_review import CONTROL_EFFECTS, INDEPENDENT_ORIGINS, verified_child_uses
 from .command_review_proof import COMMAND_EFFECTS, evidence_gaps, explain_gap
+from .command_project_flow import candidate_context
 
 
 FOCUSED_PROMPT = """Rà soát cảnh báo Command Injection (CWE-78) theo các đường được cung cấp.
@@ -48,7 +50,7 @@ def review_candidates(context, *, check_proof=False):
     return selected or paths, "independent_operands"
 
 
-def _brief(row, candidates, reason, gaps=()):
+def _brief(row, candidates, reason, gaps=(), *, include_joern_summary=True):
     alert = row["alert"]
     context = row["review_context"]
     shown = defaultdict(set)
@@ -98,16 +100,14 @@ def _brief(row, candidates, reason, gaps=()):
         excerpt = [text if index in lines else "" for index, text in enumerate(original, 1)]
         sources.append({**file, "lines": excerpt})
 
-    payload = {"alert": alert, "review_evidence": reason, "paths": candidates, "files": [
-        {"file_id": file["file_id"], "path": file["path"],
-         "numbered_source": "\n".join(f"{file['file_id']}:{n} {text.strip()}"
-                                      for n, text in enumerate(file["lines"], 1) if text.strip())}
-        for file in sources
-    ]}
+    payload = {"alert": alert, "review_evidence": reason, "paths": candidates,
+               "files": [source_view(file) for file in sources]}
     if resources:
         payload["resource_candidates"] = resources
     if context.get("execution"):
         payload["execution"] = context["execution"]
+    if include_joern_summary and "joern" in row:
+        payload["joern"] = candidate_context(row, candidates)
     for scope in ("process_configuration_scope", "program_resource_scope"):
         if scope in context:
             payload[scope] = context[scope]
@@ -117,7 +117,7 @@ def _brief(row, candidates, reason, gaps=()):
 
 
 def plan_focused_reviews(items, previous_records, schema, *, use_evidence_ids=False, compare_all=False,
-                         evidence_version=None):
+                         evidence_version=None, include_joern_steps=False, crosscheck_joern=False):
     selected, plan = {}, []
     check_proof = evidence_version == EVIDENCE_VERSION
     for issue, (row, original_request) in items.items():
@@ -128,6 +128,8 @@ def plan_focused_reviews(items, previous_records, schema, *, use_evidence_ids=Fa
         entry = {"issue_id": issue, "sample": Path(row["source"]["path"]).stem,
                      "reason": reason, "selected": bool(candidates),
                      "path_ids": [path["path_id"] for path in candidates]}
+        if include_joern_steps:
+            entry["joern_status"] = joern_status(row["joern"]) if "joern" in row else "disabled"
         gaps = evidence_gaps(row) if check_proof else []
         if gaps:
             entry["evidence_gaps"] = gaps
@@ -135,13 +137,25 @@ def plan_focused_reviews(items, previous_records, schema, *, use_evidence_ids=Fa
         plan.append(entry)
         if not candidates:
             continue
-        assessed, payload = _brief(row, candidates, reason, gaps)
+        assessed, payload = _brief(row, candidates, reason, gaps, include_joern_summary=not include_joern_steps)
         if use_evidence_ids:
             facts, cards = build_evidence(assessed, candidates, check_proof=check_proof)
             if not cards:
                 entry.update(selected=False, reason="citation_evidence_incomplete")
                 continue
+            if include_joern_steps and entry["joern_status"] == "candidate_paths":
+                context_cards = joern_cards(row, assessed, candidates, java_cards=cards if crosscheck_joern else None)
+                if context_cards:
+                    cards.update(context_cards)
+                    entry["joern_evidence_ids"] = list(context_cards)
+                    payload["joern"] = {"status": "candidate_paths", "interpretation": "Static candidate dataflow to "
+                                        "the specified Java argument. Java cards establish value and execution effects.",
+                                        "evidence_ids": list(context_cards)}
+                    payload["files"] = [source_view(file) for file in (assessed["source"], *assessed["helpers"])]
             entry["evidence_ids"] = list(cards)
+            if proposal_cards := {key: card["source_proposal_ids"] for key, card in cards.items()
+                                  if "source_proposal_ids" in card}:
+                entry["proposal_evidence_ids"] = proposal_cards
             assessed["evidence_cards"] = cards
             system = EVIDENCE_PROMPT if check_proof else LEGACY_EVIDENCE_PROMPT
             if check_proof:

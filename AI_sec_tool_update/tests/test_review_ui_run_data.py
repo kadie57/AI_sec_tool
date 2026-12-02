@@ -66,8 +66,9 @@ class ReviewRunDiscoveryTest(unittest.TestCase):
             root = Path(tmp)
             save_json(root / "path" / "llm" / "manifest.json", manifest("CWE-22", evidence_sha256="snapshot"))
             command = manifest("CWE-78")
-            for stage in ("baseline", "iris-contextual"):
+            for stage in ("baseline", "iris-contextual", "A", "B"):
                 save_json(root / "command" / stage / "llm" / "manifest.json", command)
+            save_json(root / "preview" / "A" / "dry-run" / "manifest.json", {**command, "mode": "dry-run"})
             (root / "link").symlink_to(root / "command", target_is_directory=True)
             save_json(root / "not-command" / "baseline" / "llm" / "manifest.json", manifest("CWE-89"))
             progress = root / "progress"
@@ -78,7 +79,9 @@ class ReviewRunDiscoveryTest(unittest.TestCase):
             save_json(progress / "case-0002.json", {"issue_id": "case-2", "request": request, "error": "mock"})
 
             runs = {run["name"]: run for run in list_runs(root)}
-            self.assertEqual(runs.keys(), {"command/baseline", "command/iris-contextual", "path", "progress"})
+            self.assertEqual(runs.keys(), {"command/baseline", "command/iris-contextual", "command/A", "command/B",
+                                           "path", "progress"})
+            self.assertEqual(load_cases(runs["command/A"])[0][0]["status"], "pending")
             self.assertIsNone(run_info(root, "../command/baseline"))
             self.assertIsNone(run_info(root, "link/baseline"))
             review = runs["progress"]

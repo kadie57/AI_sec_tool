@@ -60,8 +60,16 @@ Trả JSON theo thứ tự explanation, citations, verdict.
 IRIS_RESPONSE_ORDER = ("explanation", "citations", "verdict")
 IRIS_CONTEXTUAL_SCHEMA = {**SCHEMA, "required": list(IRIS_RESPONSE_ORDER),
                           "properties": {key: SCHEMA["properties"][key] for key in IRIS_RESPONSE_ORDER}}
+IRIS_CONTEXTUAL_VI_PROFILE = "iris-contextual-vi"
+IRIS_CONTEXTUAL_VI_PROMPT = IRIS_CONTEXTUAL_PROMPT + """
+Viết toàn bộ trường explanation bằng tiếng Việt, kể cả khi bằng chứng được viết
+bằng tiếng Anh. Khi viện dẫn bằng chứng, diễn giải bằng tiếng Việt và giữ nguyên
+tên API, biến, đoạn mã hoặc câu SQL được trích. Giữ nguyên file_id, số dòng
+trong citations và các giá trị verdict theo schema.
+"""
 PROMPT_PROFILES = {"baseline": (PROMPT, SCHEMA),
-                   "iris-contextual": (IRIS_CONTEXTUAL_PROMPT, IRIS_CONTEXTUAL_SCHEMA)}
+                   "iris-contextual": (IRIS_CONTEXTUAL_PROMPT, IRIS_CONTEXTUAL_SCHEMA),
+                   IRIS_CONTEXTUAL_VI_PROFILE: (IRIS_CONTEXTUAL_VI_PROMPT, IRIS_CONTEXTUAL_SCHEMA)}
 
 
 def normalize_row(row):
@@ -275,7 +283,7 @@ def main():
     r.add_argument("--bind-warning-citation", action="store_true",
                    help="Gắn dòng đầu của cảnh báo khi LLM đã trích được bằng chứng hỗ trợ hợp lệ.")
     r.add_argument("--prompt-profile", choices=PROMPT_PROFILES, default="baseline",
-                   help="Dùng iris-contextual để trình bày căn cứ trước nhãn và hướng dẫn riêng cho CWE-89.")
+                   help="Dùng iris-contextual-vi để trình bày căn cứ và giải thích CWE-89 bằng tiếng Việt.")
     r.add_argument("--timeout", type=int, default=900)
     c = modes.add_parser("compare")
     c.add_argument("before", type=Path)

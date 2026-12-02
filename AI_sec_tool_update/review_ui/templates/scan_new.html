@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Quét mã nguồn mới{% endblock %}
+{% block scripts %}<script defer src="{{ url_for('static', filename='scan.js') }}"></script>{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h1>Quét mã nguồn mới</h1><p>Chọn thư mục Java để lấy cảnh báo từ SonarQube tại {{ sonar_url }}.</p></div></div>
+<form id="scan-new" class="panel scan-form" action="{{ url_for('scan.create') }}" method="post" enctype="multipart/form-data">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="java-directory">Thư mục dự án Java</label>
+  <input type="file" id="java-directory" webkitdirectory multiple required aria-describedby="java-directory-info">
+  <p id="java-directory-info" class="muted">Các tệp .java được gửi cùng đường dẫn tương đối.</p>
+  <label for="profile">Cấu hình biên dịch</label>
+  <select id="profile" name="profile">
+    <option value="auto" selected>Tự nhận diện</option>
+    {% for key, profile in profiles.items() %}<option value="{{ key }}">{{ profile[0] }}</option>{% endfor %}
+  </select>
+  <label for="sonar-token">SonarQube User token</label>
+  <input id="sonar-token" type="password" name="sonar_token" autocomplete="off" {% if not has_token %}required{% endif %}>
+  {% if has_token %}<p class="muted">Để trống nếu dùng token cấu hình trên server.</p>{% endif %}
+  <div><button class="scan-primary" type="submit">Quét SonarQube</button></div>
+  <p class="scan-error" role="alert" data-form-error hidden></p>
+</form>
+{% endblock %}

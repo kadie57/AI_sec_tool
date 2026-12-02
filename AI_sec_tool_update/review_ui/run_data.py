@@ -9,8 +9,7 @@ from analyzers.path_traversal.evidence.path_citation_audit import check_citation
 from common.ollama_review import VERDICTS, decode_response, digest
 
 CATEGORIES = {"CWE-89": "SQL Injection", "CWE-22": "Path Traversal", "CWE-78": "Command Injection"}
-COMMAND_STAGES = ("baseline", "iris-contextual")
-NESTED_STAGES = (*COMMAND_STAGES, "B")
+COMMAND_STAGES = ("baseline", "iris-contextual", "A", "B")
 CITATION_VERSION = "path-citation-selection-v2"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 NUMBERED_LINE = re.compile(r"(F\d+):([1-9]\d*)(?: (.*))?")
@@ -41,13 +40,14 @@ def read_object(path):
 def run_info(root, name):
     parts = name.split("/")
     if (not all(RUN_NAME.fullmatch(part) for part in parts) or len(parts) > 2
-            or (len(parts) == 2 and parts[1] not in NESTED_STAGES)):
+            or (len(parts) == 2 and parts[1] not in COMMAND_STAGES)):
         return None
     directory = root.joinpath(*parts)
     if (root / parts[0]).is_symlink() or directory.is_symlink() or not directory.is_dir():
         return None
     if len(parts) == 2 and parts[1] == "B":
-        return path_trial_info(root, parts[0], directory)
+        if trial := path_trial_info(root, parts[0], directory):
+            return trial
     manifest_path = artifact(directory, "llm", "manifest.json")
     manifest = read_object(manifest_path)
     citation_review = False
@@ -92,7 +92,7 @@ def list_runs(root):
     if not root.is_dir():
         return []
     names = (name for path in root.iterdir() for name in (
-        path.name, *(f"{path.name}/{stage}" for stage in NESTED_STAGES),
+        path.name, *(f"{path.name}/{stage}" for stage in COMMAND_STAGES),
     ))
     return sorted(
         (run for name in names if (run := run_info(root, name))),

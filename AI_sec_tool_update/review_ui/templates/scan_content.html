@@ -1,0 +1,78 @@
+{% set phase = run.progress.phase %}
+<div data-scan-content data-active="{{ 'yes' if run.active else 'no' }}">
+  <section class="panel scan-status" aria-labelledby="scan-status-title">
+    <div role="status" aria-live="polite">
+      <h2 id="scan-status-title">{{ phase_labels[phase] }}{% if run.progress.cwe %} · {{ categories[run.progress.cwe] }}{% endif %}</h2>
+      {% if selection %}<p>{{ done }}/{{ selection|length }} cảnh báo đã chọn đã có kết quả hoặc trạng thái lỗi.</p>{% endif %}
+      {% if report.scan and report.scan.state == 'COLLECTED' %}
+        {% if label_score.scored %}
+          <p><strong>Khớp nhãn OWASP {{ label_score.matched }} / {{ label_score.scored }}</strong>
+            <span class="muted">· {{ label_score.unknown }} UNKNOWN · {{ label_score.known }} cảnh báo có nhãn chuẩn</span></p>
+          <p class="muted">Mẫu số gồm cảnh báo có nhãn chuẩn và đã có verdict, kể cả UNKNOWN.</p>
+        {% elif label_score.known %}
+          <p class="muted">{{ label_score.known }} cảnh báo có nhãn OWASP. Đang chờ verdict để đối chiếu.</p>
+        {% else %}
+          <p class="muted">Chưa có nhãn tham chiếu được xác minh cho lượt này.</p>
+        {% endif %}
+      {% endif %}
+    </div>
+    {% if run.active %}<progress {% if selection %}value="{{ done }}" max="{{ selection|length }}"{% endif %} aria-label="Tiến độ lượt phân tích"></progress>{% endif %}
+    <dl class="scan-provenance">
+      <dt>Biên dịch</dt><dd>{{ build_profile }}</dd>
+      {% if report.scan %}
+      {% if report.scan.project %}<dt>Project</dt><dd><code>{{ report.scan.project }}</code></dd>{% endif %}
+      {% if report.scan.ce_task_id %}<dt>CE task</dt><dd><code>{{ report.scan.ce_task_id }}</code></dd>{% endif %}
+      {% if report.scan.analysis_id %}<dt>Analysis</dt><dd><code>{{ report.scan.analysis_id }}</code></dd>{% endif %}
+      {% endif %}
+    </dl>
+    {% if run.progress.error %}<p class="scan-error" role="alert">{% if run.progress.failed_phase %}{{ phase_labels[run.progress.failed_phase] }}. {% endif %}{{ run.progress.error }}</p>{% endif %}
+    {% if phase == 'scan_failed' %}<p><a href="{{ url_for('scan.new') }}">Quét lại từ thư mục nguồn</a></p>{% endif %}
+  </section>
+  {% if report.scan and report.scan.state == 'COLLECTED' %}
+  <div class="stats run-stats" aria-label="Cảnh báo đã thu thập">
+    {% for cwe, category in categories.items() %}
+    {% set numbers = report.by_cwe.get(cwe, {}) %}
+    {% set score = label_scores_by_cwe.get(cwe) %}
+    <article><span>{{ category }}</span><strong>{{ numbers.get('findings', 0) }}</strong>
+      <small>{{ numbers.get('reviewed', 0) }} đã thẩm định · {{ numbers.get('processing_errors', 0) }} lỗi xử lý</small>
+      {% if score and score.scored %}<small>Khớp nhãn {{ score.matched }} / {{ score.scored }}</small>{% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  <form data-scan-review class="panel" method="post" action="{{ url_for('scan.review_selected', name=run.name) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="panel-heading">
+      <div><h2>Cảnh báo SonarQube</h2><p>{{ report.total_findings }} cảnh báo · {{ report.outside_scope }} ngoài phạm vi thẩm định</p></div>
+      <button class="scan-primary" type="submit" disabled>Thẩm định cảnh báo đã chọn</button>
+    </div>
+    <p class="scan-error scan-form-message" role="alert" data-form-error hidden></p>
+    <div class="table-wrap">
+      <table class="scan-alerts">
+        <thead><tr><th scope="col">Chọn</th><th scope="col">CWE và rule</th><th scope="col">Tệp và dòng</th><th scope="col">Thông báo SonarQube</th><th scope="col">Trạng thái</th></tr></thead>
+        <tbody>
+        {% for row in rows|sort(attribute='supported', reverse=true) %}
+        <tr data-issue="{{ row.issue_id }}" data-status="{{ row.status|default('outside') }}" data-cwe="{{ row.cwe or '' }}">
+          <td>{% if row.supported %}<input type="checkbox" name="issue" value="{{ row.issue_id }}" aria-label="Chọn {{ row.rule }} dòng {{ row.line }}" {% if row.issue_id in selection %}checked{% endif %} {% if run.active or row.status != 'pending' %}disabled{% endif %}>{% else %}—{% endif %}</td>
+          <td>{% if row.cwe %}<span class="category cwe-{{ row.cwe }}">{{ row.cwe }}</span><br>{% endif %}<code>{{ row.rule }}</code></td>
+          <td>{% set file = row.file|default((row.component or '').split(':', 1)[-1]) %}<span title="{{ file }}">{{ file.rsplit('/', 1)[-1] }}</span>{% if row.line %} · {{ row.line }}{% endif %}</td>
+          <td>{{ row.message }}</td>
+          <td>
+            {% if not row.supported %}<span class="muted">Ngoài phạm vi</span>
+            {% elif row.status == 'pending' and row.issue_id in selection and run.active %}<span>Đang chờ kết quả</span>
+            {% elif row.status == 'pending' %}<span>Chưa thẩm định</span>
+            {% else %}
+              {% if row.status == 'processing_error' %}<strong class="scan-error">Lỗi xử lý</strong>{% else %}<strong class="verdict">{{ row.verdict }}</strong>{% endif %}
+              <details class="scan-result"><summary>Xem chi tiết</summary>
+                <p>{{ row.explanation }}</p>
+                {% if row.citations %}<ul>{% for ref in row.citations %}<li><code>{{ ref.file }}:{{ ref.line }}</code></li>{% endfor %}</ul>{% endif %}
+              </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}<tr><td colspan="5" class="empty">SonarQube không trả cảnh báo cho lượt này.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </form>
+  {% endif %}
+</div>

@@ -86,7 +86,7 @@ def decode_response(result):
 
 
 def run_requests(items, output, timeout, config, system, schema, assess, *, dry_run=False,
-                 expected_model_digest=None, reused_results=None, stop_on_connection_error=False):
+                 expected_model_digest=None, reused_results=None, stop_on_connection_error=False, on_result=None):
     reused_results = reused_results or {}
     if (dry_run and reused_results) or not reused_results.keys() <= items.keys():
         raise ValueError("Saved responses do not belong to this run.")
@@ -141,6 +141,8 @@ def run_requests(items, output, timeout, config, system, schema, assess, *, dry_
                     connection_error = exc
             result["elapsed_seconds"] = round(time.monotonic() - start, 3)
         write(dest, result)
+        if on_result is not None:
+            on_result(key, result, dest)
         if connection_error:
             raise ConnectionError(
                 f"Ollama bị ngắt hoặc quá thời gian chờ. Đã lưu tiến độ tại {output}. {connection_error}"
