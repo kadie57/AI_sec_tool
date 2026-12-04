@@ -154,6 +154,9 @@ td:first-child { overflow-wrap: anywhere; }
 .scan-primary { background: var(--teal); color: #fff; border: 1px solid var(--teal); border-radius: .45rem; padding: .6rem .9rem; font-weight: 650; text-decoration: none; }
 .scan-primary:hover { background: #004f4d; color: #fff; }
 .scan-primary:disabled { opacity: .55; cursor: default; }
+.scan-stop { color: #971e1e; background: var(--surface); border: 1px solid currentColor; border-radius: .45rem; padding: .45rem .75rem; font-weight: 650; }
+.scan-stop:hover:not(:disabled) { background: #fff0f0; }
+.scan-stop:disabled { opacity: .55; cursor: default; }
 .scan-form { display: grid; gap: .6rem; max-width: 43rem; padding: 1.2rem; }
 .scan-form label { font-weight: 650; }
 .scan-form input:not([type=hidden]), .scan-form select { min-height: 2.6rem; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: .42rem; background: var(--surface); color: var(--ink); }
@@ -165,6 +168,11 @@ td:first-child { overflow-wrap: anywhere; }
 .scan-provenance dd { margin: 0; }
 .scan-error { color: #971e1e; }
 .scan-form-message { margin-inline: 1.15rem; }
+.scan-selection { margin: 0 1.15rem 1rem; padding: .5rem .75rem .65rem; border: 1px solid var(--line); border-radius: .45rem; }
+.scan-selection legend { padding-inline: .3rem; font-weight: 650; }
+.scan-selection > div { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; }
+.scan-selection label { display: inline-flex; align-items: center; gap: .3rem; }
+.scan-selection input { accent-color: var(--teal); }
 .scan-alerts td { vertical-align: top; }
 .scan-alerts code { overflow-wrap: anywhere; }
 .scan-result { min-width: 8rem; max-width: 30rem; margin: .35rem 0 0; }

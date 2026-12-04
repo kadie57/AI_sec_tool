@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from functools import partial
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,7 +10,8 @@ from pathlib import Path
 import requests
 
 from common.ollama_review import (
-    MODEL, OPTIONS, SCHEMA, decode_response, digest, read, read_results, run_requests, serial, validate, write,
+    MODEL, OPTIONS, SCHEMA, decode_response, digest, inconclusive_assessment, read, read_results,
+    run_requests, serial, validate, validate_review_citations, write,
 )
 
 from .evidence.path_citation_audit import (
@@ -268,13 +270,29 @@ def plan(evidence, prompt_profile=BASELINE_PROFILE, *, evidence_layout=BASELINE_
     return config, items
 
 
-def assess_response(result, row):
+def assess_response(result, row, *, enforce_evidence=False):
     response = decode_response(result)
-    assessment = validate(response, row, bind_warning_citation=True)
-    result["assessment"] = assessment
-    if assessment["citations"] != response["citations"]:
+    gap = None
+    if enforce_evidence:
+        assessment, gap = validate_review_citations(response, row, bind_warning_citation=True)
+    else:
+        assessment = validate(response, row, bind_warning_citation=True)
+    if not gap and assessment["citations"] != response["citations"]:
         result["warning_citation_added"] = {"origin": "sonarqube_alert",
                                             "reference": assessment["citations"][0]}
+    if enforce_evidence and assessment["verdict"] != "UNKNOWN":
+        audit = check_citations(json.loads(result["request"]["prompt"]), assessment)
+        if audit["status"] == "EVIDENCE_CONFLICT":
+            assessment = inconclusive_assessment(assessment, audit["reason"])
+            gap = "path_verdict_conflicts_with_verified_operands"
+        elif audit["status"] == "MISSING_DECISIVE_CITATIONS":
+            assessment = inconclusive_assessment(
+                assessment, "Chưa đủ căn cứ chốt nhãn vì dẫn chiếu chưa bao phủ các bước quyết định tại thao tác tệp.",
+            )
+            gap = "missing_decisive_path_citations"
+    if gap:
+        result["evidence_gap"] = gap
+    result["assessment"] = assessment
     return response
 
 
@@ -285,6 +303,8 @@ def load_saved_reviews(evidence, results):
     config, items = plan(evidence, profile, evidence_layout=layout)
     if any(manifest.get(key) != value for key, value in config.items()) or records.keys() != items.keys():
         raise ValueError("Saved requests do not cover the prepared Path Traversal warnings.")
+    if manifest.get("evidence_failure_policy") == "unknown":
+        config["evidence_failure_policy"] = "unknown"
     for issue_id, (row, request) in items.items():
         archived, _ = records[issue_id]
         if (archived["alert"] != row["alert"] or archived["source"] != row["source"]["sha256"]
@@ -293,9 +313,9 @@ def load_saved_reviews(evidence, results):
     return manifest, config, items, records
 
 
-def verify_saved_assessment(result, row):
-    checked = {"ollama_response": result["ollama_response"]}
-    response = assess_response(checked, row)
+def verify_saved_assessment(result, row, *, enforce_evidence=False):
+    checked = {"ollama_response": result["ollama_response"], "request": result.get("request")}
+    response = assess_response(checked, row, enforce_evidence=enforce_evidence)
     if checked["assessment"] != result["assessment"]:
         raise ValueError("Saved assessment does not match the original model response.")
     return response
@@ -320,7 +340,7 @@ def reusable_reviews(results, config, items, model_digest):
                 or json.dumps(result["request"]) != json.dumps(request)):
             continue
         try:
-            verify_saved_assessment(result, row)
+            verify_saved_assessment(result, row, enforce_evidence=config.get("evidence_failure_policy") == "unknown")
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
         reusable[issue_id] = result
@@ -329,11 +349,12 @@ def reusable_reviews(results, config, items, model_digest):
 
 def retry_saved_reviews(evidence, results, output, collection, reference, timeout):
     manifest, config, items, records = load_saved_reviews(evidence, results)
+    enforce_evidence = config.get("evidence_failure_policy") == "unknown"
     reusable = {}
     for issue_id, (row, _) in items.items():
         _, result = records[issue_id]
         if result and "error" not in result:
-            verify_saved_assessment(result, row)
+            verify_saved_assessment(result, row, enforce_evidence=enforce_evidence)
             reusable[issue_id] = result
     if len(reusable) == len(items):
         raise ValueError("Lượt này đã có phản hồi hợp lệ cho mọi cảnh báo.")
@@ -348,7 +369,8 @@ def retry_saved_reviews(evidence, results, output, collection, reference, timeou
     output.mkdir(parents=True, exist_ok=False)
     config.update(retry_source=str(results), reused_response_count=len(reusable), reference_sha256=reference_hash)
     print(f"Dùng lại {len(reusable)} phản hồi hợp lệ, chạy lại {len(items) - len(reusable)} ca. Lưu tại {output}.", flush=True)
-    run_requests(items, output / "llm", timeout, config, PROMPT_PROFILES[profile], PATH_SCHEMA, assess_response,
+    assess = partial(assess_response, enforce_evidence=enforce_evidence)
+    run_requests(items, output / "llm", timeout, config, PROMPT_PROFILES[profile], PATH_SCHEMA, assess,
                  expected_model_digest=manifest["model_digest"], reused_results=reusable, stop_on_connection_error=True)
     result = score(evidence, output / "llm", collection, reference)
     write(output / "summary.json", result)
@@ -357,6 +379,7 @@ def retry_saved_reviews(evidence, results, output, collection, reference, timeou
 
 def audit_citations(evidence, results, *, collection=None, reference_labels=None, support_explanations=False):
     manifest, config, items, records = load_saved_reviews(evidence, results)
+    enforce_evidence = config.get("evidence_failure_policy") == "unknown"
     completion = collection is not None and reference_labels is not None
     if support_explanations and not completion:
         raise ValueError("Cần cảnh báo và nhãn tham chiếu của lượt gốc để đối chiếu dẫn chứng.")
@@ -380,7 +403,7 @@ def audit_citations(evidence, results, *, collection=None, reference_labels=None
             if support_explanations:
                 case["support_review"] = {"status": "EVIDENCE_GAP", "reason": "Thiếu phản hồi hợp lệ đã lưu."}
         else:
-            response = verify_saved_assessment(result, row)
+            response = verify_saved_assessment(result, row, enforce_evidence=enforce_evidence)
             payload = json.loads(request["prompt"])
             case.update(model_verdict=response["verdict"], **check_citations(payload, response))
             if completion:
@@ -479,10 +502,11 @@ def compare_citation_audits(report, earlier):
 
 def review_citations(evidence, results, output, timeout, *, dry_run=False, missing_only=False, compact_context=False):
     manifest, config, items, records = load_saved_reviews(evidence, results)
+    verify = partial(verify_saved_assessment, enforce_evidence=config.get("evidence_failure_policy") == "unknown")
     cases = []
     for issue_id, (row, request) in items.items():
         _, result = records[issue_id]
-        response = verify_saved_assessment(result, row) if result and "error" not in result else None
+        response = verify(result, row) if result and "error" not in result else None
         cases.append((row, request, response))
     run_citation_selection(cases, manifest, config["evidence_sha256"], results, output, timeout,
                            dry_run=dry_run, missing_only=missing_only, compact_context=compact_context)
@@ -490,6 +514,7 @@ def review_citations(evidence, results, output, timeout, *, dry_run=False, missi
 
 def explain_java_citations(evidence, results):
     manifest, config, items, records = load_saved_reviews(evidence, results)
+    enforce_evidence = config.get("evidence_failure_policy") == "unknown"
     cases = []
     for issue_id, (row, request) in items.items():
         archived, result = records[issue_id]
@@ -498,7 +523,7 @@ def explain_java_citations(evidence, results):
         if not result or "error" in result:
             case.update(status="REVIEW_NOT_AVAILABLE", model_verdict=None, verified_java_explanations=[])
         else:
-            response = verify_saved_assessment(result, row)
+            response = verify_saved_assessment(result, row, enforce_evidence=enforce_evidence)
             payload = json.loads(request["prompt"])
             verdict = response["verdict"]
             proofs = verified_java_explanations(row, payload, verdict)
@@ -556,7 +581,8 @@ def score(evidence, results, collection, reference):
         if "error" in result:
             verdict = "ERROR"
         else:
-            verdict = verify_saved_assessment(result, row)["verdict"]
+            verify_saved_assessment(result, row, enforce_evidence=config.get("evidence_failure_policy") == "unknown")
+            verdict = result["assessment"]["verdict"]
         if verdict == "LIKELY_TP":
             outcome = "TP" if truth else "FP"
         elif verdict == "LIKELY_FP":

@@ -1,0 +1,7 @@
+- queries: .
+  from: codeql/java-queries
+- include:
+    id:
+      - java/sql-injection
+      - java/path-injection
+      - java/command-line-injection

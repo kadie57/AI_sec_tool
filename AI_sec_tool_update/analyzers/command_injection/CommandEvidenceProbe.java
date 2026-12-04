@@ -20,11 +20,15 @@ public class CommandEvidenceProbe {
         "javax.servlet.ServletRequest", "javax.servlet.http.HttpServletRequest",
         "jakarta.servlet.ServletRequest", "jakarta.servlet.http.HttpServletRequest");
     private static final Set<String> REQUEST_READS = Set.of(
-        "getParameter", "getParameterValues", "getParameterMap", "getParameterNames", "getHeader", "getHeaders",
+        "getParameter", "getParameterValues", "getParameterMap", "getParameterNames", "getHeader", "getHeaders", "getCookies",
         "getQueryString", "getRequestURI", "getPathInfo", "getReader", "getInputStream");
 
     static boolean isHttpRead(String owner, String method) {
         return REQUEST_TYPES.contains(owner) && REQUEST_READS.contains(method);
+    }
+
+    static boolean isCookie(String type) {
+        return type.equals("javax.servlet.http.Cookie") || type.equals("jakarta.servlet.http.Cookie");
     }
 
     private static String role(String owner, String method, List<String> parameters) {

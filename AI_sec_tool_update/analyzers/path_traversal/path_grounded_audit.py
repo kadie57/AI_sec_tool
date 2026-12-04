@@ -44,6 +44,7 @@ def verified_coordinates(row, payload, review, code):
 
 def audit(evidence, results, collection, labels_file, review_file):
     manifest, config, items, records = load_saved_reviews(evidence, results)
+    enforce_evidence = config.get("evidence_failure_policy") == "unknown"
     _, labels, label_hash = scoring_inputs(evidence, collection, labels_file, config["analysis_id"])
     if manifest.get("reference_sha256") != label_hash:
         raise ValueError("Nhãn tham chiếu khác lượt Qwen đã lưu.")
@@ -53,7 +54,7 @@ def audit(evidence, results, collection, labels_file, review_file):
     cases = []
     for issue, (row, request) in items.items():
         archived, result = records[issue]
-        response = verify_saved_assessment(result, row)
+        response = verify_saved_assessment(result, row, enforce_evidence=enforce_evidence)
         review = reviews["cases"][issue]
         if (review["request_sha256"] != archived["request_sha256"]
                 or review["response_sha256"] != digest(response)):

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import demo_cli
-from common.ollama_review import MODEL, SCHEMA, digest, read
+from common.ollama_review import MODEL, SCHEMA, digest, read, serial
 from common.run_io import save_json
 
 
@@ -34,21 +34,23 @@ class DemoCliTests(unittest.TestCase):
                   patch.object(demo_cli, "command_review_items", return_value=({}, [])) as requests):
                 output = root / "default"
                 output.mkdir()
-                config, _, system, *_ = demo_cli.PLANNERS["CWE-78"](args, root, root, output, [], [])
-                requests.assert_called_once_with({}, system=demo_cli.command_evidence_ids.ROLE_PROMPT,
+                config, _, system, _, assess, _ = demo_cli.PLANNERS["CWE-78"](args, root, root, output, [], [])
+                requests.assert_called_once_with({}, system=demo_cli.command_evidence_ids.VERIFIED_NEGATIVE_PROMPT,
                                                  crosscheck_joern=True)
                 self.assertEqual(config["prompt_profile"], demo_cli.COMMAND_DEFAULT_PROFILE)
                 self.assertEqual(config["prompt_sha256"], digest(system))
+                self.assertEqual(config["evidence_failure_policy"], "unknown")
                 graph.assert_called_once()
 
                 requests.reset_mock()
                 baseline = root / "baseline"
                 baseline.mkdir()
-                config, _, system, *_ = demo_cli.command_plan(
+                config, _, system, _, baseline_assess, _ = demo_cli.command_plan(
                     args, root, root, baseline, [], [], profile=demo_cli.COMMAND_BASELINE_PROFILE,
                 )
                 requests.assert_called_once_with({}, system=demo_cli.COMMAND_PROMPT, crosscheck_joern=False)
                 self.assertEqual(config["prompt_sha256"], digest(demo_cli.COMMAND_PROMPT))
+                self.assertIs(assess, baseline_assess)
 
     def test_path_result_resolves_helper_citations_from_project_evidence(self):
         row = {
@@ -67,6 +69,51 @@ class DemoCliTests(unittest.TestCase):
         self.assertEqual(record["status"], "reviewed")
         self.assertEqual([ref["file"] for ref in record["citations"]], ["Example.java", "helpers/Helper.java"])
         self.assertEqual(record["joern_displayed_paths"], 1)
+
+    def test_path_planner_records_outside_citation_as_unknown(self):
+        warning_ref = {"file_id": "F0", "line": 1}
+        missing_ref = {"file_id": "F2", "line": 3}
+        row = {"alert": {"start_line": 1, "end_line": 1},
+               "source": {"file_id": "F0", "path": "Example.java", "lines": ["class Example {}"]},
+               "helpers": []}
+        response = {"verdict": "LIKELY_FP", "explanation": "Evidence", "citations": [warning_ref, missing_ref]}
+        result = {"ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 12,
+                                      "response": serial(response)}}
+        args = Namespace(joern_image=demo_cli.DEFAULT_IMAGE, benchmark_root=None)
+        with (patch.object(demo_cli.path_base, "export_evidence"),
+              patch.object(demo_cli.path_flow, "export_project_flows"),
+              patch.object(demo_cli.path_review, "plan", return_value=({}, {}))):
+            _, _, _, _, assess, _ = demo_cli.path_plan(args, Path("collection"), Path("source"),
+                                                       Path("output"), [], [])
+        with self.assertRaisesRegex(ValueError, "Citation outside provided code"):
+            demo_cli.path_review.assess_response(result, row)
+        assess(result, row)
+        record = {"cwe": "CWE-22"}
+        demo_cli.attach_result(record, row, result, Path("case-0001.json"))
+        self.assertEqual(record["status"], "reviewed")
+        self.assertEqual(record["verdict"], "UNKNOWN")
+        self.assertEqual(record["evidence_gap"], "citation_outside_evidence")
+        self.assertIn("F2:3", record["explanation"])
+        self.assertEqual(record["citations"], [{**warning_ref, "file": "Example.java"}])
+        self.assertNotIn("citation_rejection", record)
+        self.assertEqual(demo_cli.path_review.decode_response(result), response)
+
+    def test_path_live_verdict_conflicting_with_fixed_operand_returns_unknown(self):
+        target = {"file_id": "F0", "line": 2, "api_line": 2, "owner": "java.io.File",
+                  "method": "exists", "java_operand_value": {"origin": "fixed_value", "steps": []}}
+        project = {"operations": [{"target": target, "paths": []}], "unverified_operand_count": 0}
+        row = {"alert": {"start_line": 2, "end_line": 2},
+               "source": {"file_id": "F0", "lines": ['File path = new File("local.txt");', "path.exists();"]},
+               "helpers": []}
+        response = {"verdict": "LIKELY_TP", "explanation": "Ví dụ.",
+                    "citations": [{"file_id": "F0", "line": line} for line in (1, 2)]}
+        result = {"request": {"prompt": serial({"project_flow": project})},
+                  "ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 12,
+                                      "response": serial(response)}}
+        demo_cli.path_review.assess_response(result, row, enforce_evidence=True)
+        self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(result["assessment"]["citations"], response["citations"])
+        self.assertEqual(result["evidence_gap"], "path_verdict_conflicts_with_verified_operands")
 
     def test_sql_helper_is_pinned_and_kept_outside_the_scan_snapshot(self):
         raw = b"class Helper {}\n"

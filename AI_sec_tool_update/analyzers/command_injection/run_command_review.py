@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+import csv
 from itertools import combinations
 from hashlib import sha256
 import json
@@ -13,7 +14,10 @@ from tempfile import TemporaryDirectory
 import requests
 
 from common.joern_project import java_dependencies
-from common.ollama_review import MODEL, OPTIONS, SCHEMA, decode_response, digest, read, read_results, run_requests, serial, validate
+from common.ollama_review import (
+    MODEL, OPTIONS, SCHEMA, decode_response, digest, inconclusive_assessment, read, read_results,
+    run_requests, serial, validate, validate_review_citations,
+)
 from common.run_io import redact, run_command, save_json
 from common.sonar_artifacts import issue_range, resolve_issue_path
 from common.source_text import mask_java
@@ -225,7 +229,9 @@ def parse_sites(output, line_count, support=None):
                     or any(name not in support or not SCRIPT_PATH.fullmatch(name) for name in (*resources, *programs))
                     or (site["role"] == "runtime_string_exec" and
                         any(not one_token_resource(support[name].get("launch_path")) for name in programs))
-                    or bool(environment_control) != bool(programs)
+                    or (environment_control and not programs)
+                    or (programs and (role != "environment" or slot != 0 or origin != "http_input_in_value"
+                                      or (not environment_control and environment_gap != "environment_entry_name_unverified")))
                     or (environment_control and (role != "environment" or slot != 0 or origin != "http_input_in_value"
                                                  or not re.fullmatch(rf"(?:\*|{ENV_NAME})", environment_control)))
                     or (transforms and not environment_control)
@@ -270,6 +276,8 @@ def parse_sites(output, line_count, support=None):
                     transformations.append({"kind": kind, "path": name, "line": number})
                 if transformations:
                     value["environment_transformations"] = transformations
+            elif programs:
+                value["child_program_candidates"] = programs
             for label, refs in (("support_sources", sources), ("support_steps", steps)):
                 if external := [{"path": name, "line": n} for name, n in refs if name != "F0"]:
                     value[label] = external
@@ -469,6 +477,9 @@ def contextual_evidence(java, helpers=(), resource_links=()):
             path["program_resource_ids"] = [file_ids[name] for name in value["program_resources"]]
         if value.get("environment_gap"):
             path["environment_gap"] = value["environment_gap"]
+            if child_programs := value.get("child_program_candidates"):
+                programs = {file_ids[name] for name in child_programs if name in file_ids}
+                path["child_environment_candidates"] = bind_child_environment("*", programs, resources, by_id)
         if value.get("environment_control"):
             programs = {file_ids[name] for name in value["child_programs"]}
             path["child_environment_uses"] = bind_child_environment(value["environment_control"], programs,
@@ -569,7 +580,7 @@ def plan_requests(rows, evidence_layout="baseline", *, show_guidance=True, inclu
     return items
 
 
-def assess(result, row, *, archived_response=None):
+def assess(result, row, *, archived_response=None, enforce_evidence=False):
     response = decode_response(result) if archived_response is None else archived_response
     if not isinstance(response, dict):
         raise ValueError("Invalid JSON fields")
@@ -586,15 +597,19 @@ def assess(result, row, *, archived_response=None):
     standard = {key: value for key, value in response.items() if key != "path_ids"}
     if evidence_issue:
         standard["verdict"] = "UNKNOWN"
-    assessment = validate(standard, row, bind_warning_citation=True)
+    citation_gap = None
+    if enforce_evidence:
+        assessment, citation_gap = validate_review_citations(standard, row, bind_warning_citation=True)
+    else:
+        assessment = validate(standard, row, bind_warning_citation=True)
     alert = row["alert"]
     if assessment["verdict"] != "UNKNOWN" and not any(
         ref["file_id"] != "F0" or not alert["start_line"] <= ref["line"] <= alert["end_line"]
         for ref in standard["citations"]
     ):
         raise ValueError("Decisive verdict needs warning line and independent supporting evidence")
-    if evidence_issue:
-        validation = {"status": "insufficient", "reason": evidence_issue, "path_ids": []}
+    if citation_gap or evidence_issue:
+        validation = {"status": "insufficient", "reason": citation_gap or evidence_issue, "path_ids": []}
     else:
         validation = validate_paths(row["review_context"], alert, response,
                                     infer_selection=(replay and not using_ids) or row["infer_path_selection"],
@@ -603,7 +618,7 @@ def assess(result, row, *, archived_response=None):
     if using_ids:
         validation["selection"] = "model_supplied_evidence_ids"
         context = row["review_context"]
-        if validation["status"] == "model_unknown" and context.get("environment_analysis"):
+        if not enforce_evidence and validation["status"] == "model_unknown" and context.get("environment_analysis"):
             selected = set(response["path_ids"])
             verified = [path["path_id"] for path in context["paths"]
                         if path["path_id"] in selected and verified_child_uses(path)]
@@ -616,13 +631,14 @@ def assess(result, row, *, archived_response=None):
                                                  "path_ids": proof["path_ids"]}
     result["model_verdict"] = response["verdict"]
     result["evidence_validation"] = validation
-    if assessment["citations"] != standard["citations"]:
+    if not citation_gap and assessment["citations"] != standard["citations"]:
         result["warning_citation_added"] = {"origin": "sonarqube_alert", "reference": assessment["citations"][0]}
-    if validation["status"] in {"insufficient", "conflicted"}:
-        assessment = {**assessment, "verdict": "UNKNOWN",
-                      "explanation": "Cần thẩm định thêm vì bằng chứng chưa hỗ trợ kết luận của mô hình."}
+    if not citation_gap and validation["status"] in {"insufficient", "conflicted"}:
+        assessment = inconclusive_assessment(
+            assessment, "Cần thẩm định thêm vì bằng chứng chưa hỗ trợ kết luận của mô hình.",
+        )
     result["assessment"] = assessment
-    if row.get("check_review_proof"):
+    if row.get("check_review_proof") and not citation_gap:
         enforce_review_proof(row, result)
     if joern_citations:
         validated = validate({"verdict": "UNKNOWN", "explanation": assessment["explanation"],
@@ -633,9 +649,9 @@ def assess(result, row, *, archived_response=None):
                                         for ref in (*assessment["citations"], *validated)}.values())
 
 
-def check_saved_assessment(result, row):
+def check_saved_assessment(result, row, *, enforce_evidence=False):
     checked = {"ollama_response": result["ollama_response"]}
-    assess(checked, row)
+    assess(checked, row, enforce_evidence=enforce_evidence)
     audited = ("assessment", "warning_citation_added", "model_verdict", "evidence_validation", "evidence_selection",
                "citation_audit", "explanation_origin", "joern_citations")
     if any(checked.get(field) != result.get(field) for field in audited):
@@ -645,8 +661,14 @@ def check_saved_assessment(result, row):
 
 def load_labels(path, manifest, rows):
     raw = path.read_bytes()
-    labels = {sample: row["real_vulnerability"] for sample, row in json.loads(raw)["labels"].items()
-              if row["category"] == "cmdi" and row["cwe"] == "78"}
+    if path.suffix.lower() == ".csv":
+        records = csv.DictReader(raw.decode("utf-8-sig").splitlines())
+        values = {"true": True, "false": False}
+        labels = {row["sample_id"]: values.get(row["real_vulnerability"]) for row in records
+                  if row["category"] == "cmdi" and row["cwe"] == "78"}
+    else:
+        labels = {sample: row["real_vulnerability"] for sample, row in json.loads(raw)["labels"].items()
+                  if row["category"] == "cmdi" and row["cwe"] == "78"}
     scanned = {Path(path).stem for path in manifest["source_hashes"]}
     warned = {Path(row["source"]["path"]).stem for row in rows.values()}
     if not warned <= labels.keys() <= scanned or any(type(label) is not bool for label in labels.values()):

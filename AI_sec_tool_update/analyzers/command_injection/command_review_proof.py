@@ -130,6 +130,8 @@ def evidence_gaps(row):
             gaps.append({"path_id": path["path_id"], "reason": reason, "operand": sink["role"],
                          "operand_index": sink.get("operand_index"), **ref, "operand_text": source_line(files, ref),
                          "verified_source": path["Source"]})
+            if candidates := path.get("child_environment_candidates"):
+                gaps[-1]["child_environment_candidates"] = candidates
     if context.get("omitted_value_paths"):
         gaps.append({"reason": "value_path_budget_exceeded", "omitted": context["omitted_value_paths"]})
     return gaps
@@ -171,7 +173,11 @@ def explain_gap(gap):
     source = ", ".join(map(location_text, gap.get("verified_source", [])))
     known = f"Nguồn đã xác minh tại {source}. " if source else ""
     operand = f"Đối số {gap['operand']}. " if "operand" in gap else ""
-    return prefix + operand + known + GAP_DESCRIPTION.get(gap["reason"], gap["reason"])
+    explanation = prefix + operand + known + GAP_DESCRIPTION.get(gap["reason"], gap["reason"])
+    if candidates := gap.get("child_environment_candidates"):
+        reads = ", ".join(f"{use['name']} tại {location_text(use['reference'])}" for use in candidates)
+        explanation += f" Chương trình con đọc {reads}. Cần đối chiếu tên biến với mục envp trên đường này."
+    return explanation
 
 
 def value_check_refs(cards, *, limit=4):
@@ -193,10 +199,16 @@ def diagnose_unknown(row, result):
     evidence = row.get("evidence_cards", {})
     ids = result.get("evidence_selection", {}).get("evidence_ids", [])
     cards = [evidence[key] for key in ids if key in evidence and evidence[key].get("path_id") in by_id]
+    conflict = reason == "input_path_reaches_execution_operand"
+    if conflict:
+        conflicting = set(validation["path_ids"])
+        cards = [card for card in cards if card["path_id"] in conflicting]
+        if not cards:
+            cards = [card for card in evidence.values() if card.get("path_id") in conflicting]
     selected = {card["path_id"] for card in cards}
     gaps = evidence_gaps(row)
     relevant = [gap for gap in gaps if not selected or gap.get("path_id") in selected or "path_id" not in gap]
-    if not relevant:
+    if not relevant and not conflict:
         relevant = gaps
 
     verified = []
@@ -220,12 +232,26 @@ def diagnose_unknown(row, result):
             text = f"Java xác minh {origin} tại {where}, tới đối số {location_text(operand[0])}"
             if start and start[0] != operand[0]:
                 text += f" và điểm thực thi {location_text(start[0])}"
-            explanations.append(text + ".")
+            if conflict:
+                effect = EFFECT_DESCRIPTION.get(path["Sink"]["effect"])
+                if effect:
+                    text += f" với vai trò {effect}"
+                if transfer := refs.get("value_transfer"):
+                    steps = ", ".join(map(location_text, transfer[:3]))
+                    text += f". Bước truyền giá trị tại {steps}"
+                if refs.get("configuration"):
+                    text += f". Cấu hình có hiệu lực tại {location_text(refs['configuration'][0])}"
+            sentence = text + "."
+            if sentence not in explanations:
+                explanations.append(sentence)
 
     all_independent = bool(by_id) and not context.get("omitted_value_paths") and all(
         path["value_origin"] in INDEPENDENT_ORIGINS for path in by_id.values())
     missing_roles = validation.get("missing_roles", [])
-    if relevant or missing_roles:
+    if conflict:
+        status = "model_conflicts_with_verified_path"
+        explanation = "Qwen chọn LIKELY_FP. Đường Java đã xác minh đầu vào tới đối số ảnh hưởng thực thi."
+    elif relevant or missing_roles:
         status = "missing_evidence"
         details = [explain_gap(gap) for gap in relevant[:3]]
         if missing_roles:

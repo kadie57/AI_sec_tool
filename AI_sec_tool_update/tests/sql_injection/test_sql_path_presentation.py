@@ -7,7 +7,8 @@ from analyzers.sql_injection.sql_llm_experiment import plan, validate
 
 
 class SqlPathPresentationTest(unittest.TestCase):
-    def plan_case(self, paths, *, selected_evidence=None, verified_sink_note=False, structured_sink_evidence=False):
+    def plan_case(self, paths, *, selected_evidence=None, verified_sink_note=False, structured_sink_evidence=False,
+                  show_jdbc_value_gaps=False):
         row = {
             "alert": {"issue_id": "example", "cwe": "CWE-89", "start_line": 32, "end_line": 32},
             "source": {"file_id": "F0", "kind": "JAVA", "path": "Example.java", "sha256": "snapshot",
@@ -21,7 +22,8 @@ class SqlPathPresentationTest(unittest.TestCase):
             evidence = Path(directory) / "evidence.jsonl"
             evidence.write_text(json.dumps(row) + "\n", encoding="utf-8")
             visible, request = plan(evidence, path_snippets=True, verified_sink_note=verified_sink_note,
-                                    structured_sink_evidence=structured_sink_evidence)["example"]
+                                    structured_sink_evidence=structured_sink_evidence,
+                                    show_jdbc_value_gaps=show_jdbc_value_gaps)["example"]
         return visible, json.loads(request["prompt"])
 
     def test_renders_ordered_steps_at_original_positions_and_keeps_helper(self):
@@ -165,6 +167,22 @@ class SqlPathPresentationTest(unittest.TestCase):
         self.assertEqual(proof["selected_branch"], [])
         self.assertEqual(proof["value_to_jdbc"][0], {"file_id": "F1", "line": 1, "code": "return value;", "role": "servlet_request_read"})
         self.assertEqual(proof["decisive_citation_roles"]["verified_support_lines"], [{"file_id": "F1", "line": 1}])
+
+    def test_unresolved_value_is_shown_only_at_the_matching_jdbc_argument(self):
+        ref = {"file_id": "F0", "line": 12, "role": "loop_local_values_invalidated"}
+        for column in (5, 7):
+            evidence = self.value_evidence("unknown", [ref], proof_column=column)
+            evidence["jdbc_value_evidence"]["arguments"][0]["reason"] = "unsupported_or_runtime_value"
+            row, prompt = self.plan_case([], selected_evidence=evidence, structured_sink_evidence=True,
+                                         show_jdbc_value_gaps=True)
+            selected = prompt["selected_evidence"]
+            self.assertNotIn("verified_alert_sink", selected)
+            if column == 5:
+                self.assertEqual(selected["jdbc_value_gap"]["sql_argument"], {"file_id": "F0", "line": 33})
+                self.assertEqual(selected["jdbc_value_gap"]["unresolved_trace"], [{**ref, "code": "F0:12 statement12();"}])
+                self.assertEqual(row["source"]["lines"][11], "statement12();")
+            else:
+                self.assertNotIn("jdbc_value_gap", selected)
 
     def test_integer_proof_includes_exact_definitions_outside_path_excerpts(self):
         path = {"source_line": 10, "intermediate_lines": [19], "sql_argument_line": 33}

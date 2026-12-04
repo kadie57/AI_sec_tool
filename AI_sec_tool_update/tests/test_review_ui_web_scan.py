@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import demo_cli
 from common.ollama_review import MODEL, SCHEMA, digest
@@ -124,7 +125,7 @@ class WebScanTest(unittest.TestCase):
             items = {issue["key"]: (row, {"prompt": issue["key"]}) for issue in findings}
             return {"model": MODEL}, items, "test", SCHEMA, None, {}
 
-        def review(items, folder, timeout, config, system, schema, assess, *, on_result):
+        def review(items, folder, timeout, config, system, schema, assess, *, on_result, stop_requested):
             config.update(mode="ollama", model_digest="model-digest",
                           cases=[{"issue_id": key, "request_sha256": digest(req)} for key, (_, req) in items.items()])
             save_json(folder / "manifest.json", config)
@@ -179,6 +180,73 @@ class WebScanTest(unittest.TestCase):
                                                                     "issue": "path-unselected"}).status_code, 202)
             self.assertIn("Snapshot Java khác bản đã quét", self.wait(url))
             self.assertEqual(called, ["sql", "path", "command"])
+
+    def test_stop_review_preserves_results_and_allows_resuming_pending_alerts(self):
+        release_response, request_started = Event(), Event()
+        sent = []
+
+        def collect(_, snapshot, hashes, jars, classes, directory, manifest, token, *, notify):
+            project = manifest["project"]
+            findings = [{"key": key, "rule": f"findsecbugs:{rule}", "project": project,
+                         "component": f"{project}:src/main/java/Example.java", "line": 1}
+                        for key, rule in (("sql-first", "SQL_INJECTION_JDBC"),
+                                          ("sql-next", "SQL_INJECTION_JDBC"), ("path", "PATH_TRAVERSAL_IN"))]
+            manifest.update(state="COLLECTED", analysis_id="analysis", ce_task_id="task")
+            save_json(directory / "manifest.json", manifest)
+            save_json(directory / "issues.json", {"issues": findings})
+            return findings
+
+        def plan(_, collection, snapshot, output, libraries, jars):
+            def assess(result, row):
+                result["assessment"] = {"verdict": "LIKELY_FP", "explanation": "Đã thẩm định.", "citations": []}
+
+            findings = json.loads((collection / "issues.json").read_text())["issues"]
+            source = {"file_id": "F0", "path": "src/main/java/Example.java", "sha256": "test-digest"}
+            items = {issue["key"]: ({"source": source, "helpers": [], "alert": issue},
+                                   {"prompt": issue["key"], "system": "test", "format": SCHEMA})
+                     for issue in findings}
+            return {"model": MODEL}, items, "test", SCHEMA, assess, {}
+
+        def generate(url, *, json, **kwargs):
+            sent.append(json["prompt"])
+            if len(sent) == 1:
+                request_started.set()
+                if not release_response.wait(5):
+                    raise ValueError("Kiểm thử chưa cho phép hoàn tất phản hồi.")
+            return Mock(**{"json.return_value": {}})
+
+        session = Mock()
+        session.get.return_value.json.return_value = {"models": [{"name": MODEL, "digest": "test-model"}]}
+        session.post.side_effect = generate
+        with (patch.object(demo_cli, "collect", side_effect=collect), patch.object(demo_cli, "compile_sources"),
+              patch.dict(demo_cli.PLANNERS, dict.fromkeys(demo_cli.CWES, plan)),
+              patch("common.ollama_review.requests.Session", return_value=session)):
+            url = self.start().get_json()["url"]
+            self.assertNotIn("Dừng thẩm định", self.wait(url))
+            response = self.client.post(url + "/review", data={"csrf": self.csrf, "issue": ["sql-first", "sql-next", "path"]})
+            self.assertEqual(response.status_code, 202)
+            try:
+                self.assertTrue(request_started.wait(5))
+                html = self.client.get(url + "/progress").json["html"]
+                self.assertIn("Dừng thẩm định", html)
+                review_id = re.search(r'name="review_id" value="([^"]+)"', html)[1]
+                stop_url = url + "/review/stop"
+                self.assertEqual(self.client.post(stop_url, data={"review_id": review_id}).status_code, 400)
+                self.assertEqual(self.client.post(stop_url, data={"csrf": self.csrf, "review_id": "stale"}).status_code, 409)
+                self.assertEqual(self.client.post(stop_url, data={"csrf": self.csrf, "review_id": review_id}).status_code, 202)
+                self.assertIn("Đang dừng thẩm định", self.client.get(url + "/progress").json["html"])
+            finally:
+                release_response.set()
+            stopped = self.wait(url)
+            self.assertIn("Đã dừng thẩm định", stopped)
+            self.assertIn('data-issue="sql-first" data-status="reviewed"', stopped)
+            self.assertIn('data-issue="sql-next" data-status="pending"', stopped)
+            self.assertIn('data-issue="path" data-status="pending"', stopped)
+            self.assertEqual(sent, ["sql-first"])
+            self.assertEqual(self.client.post(url + "/review", data={"csrf": self.csrf,
+                                                                    "issue": ["sql-next", "path"]}).status_code, 202)
+            self.assertIn("Đã xử lý các cảnh báo đã chọn", self.wait(url))
+            self.assertEqual(sent, ["sql-first", "sql-next", "path"])
 
     def test_rejects_path_traversal_and_missing_form_token(self):
         self.assertEqual(self.start("Project/../Example.java").status_code, 400)

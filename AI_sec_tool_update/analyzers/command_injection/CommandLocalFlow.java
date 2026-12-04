@@ -11,7 +11,7 @@ final class CommandLocalFlow {
     private static final int MAX_ELEMENTS = 16;
     private static final Object UNKNOWN = new Object();
     private static final Object FIXED_TEXT = new Object();
-    private enum Input { ARRAY, PARAMETER_VALUES, MAP, NAMES, HEADERS }
+    private enum Input { ARRAY, PARAMETER_VALUES, MAP, NAMES, HEADERS, COOKIES, COOKIE }
     private enum ByteStage { TEXT, BASE64, UNKNOWN }
     private record Bytes(boolean fromInput, String textPrefix, String environmentPrefix, ByteStage stage) {}
     private record QueryField(Tree read, String key) {}
@@ -104,7 +104,8 @@ final class CommandLocalFlow {
 
         void invalidate(Value value) {
             if (value.data() == Input.ARRAY || value.data() == Input.PARAMETER_VALUES
-                    || value.data() == Input.MAP || value.data() instanceof Bytes) {
+                    || value.data() == Input.MAP || value.data() == Input.COOKIES || value.data() == Input.COOKIE
+                    || value.data() instanceof Bytes) {
                 variables.values().removeIf(stored -> stored.data() == value.data());
             }
             if (value.data() instanceof Allocation allocation) {
@@ -381,6 +382,10 @@ final class CommandLocalFlow {
             }
             return boundedLoop(path, loop.getCondition(), loop.getStatement(), loop.getUpdate(), states, returns, depth - 1);
         }
+        if (tree instanceof EnhancedForLoopTree loop) {
+            var selected = firstMatchingCookie(path, loop, states, depth);
+            if (selected != null) return selected;
+        }
         if (returns != null && tree instanceof TryTree attempt && attempt.getResources().isEmpty()
                 && attempt.getFinallyBlock() == null && attempt.getBlock().getStatements().size() == 1
                 && attempt.getBlock().getStatements().get(0) instanceof ReturnTree) {
@@ -459,6 +464,77 @@ final class CommandLocalFlow {
                 return Boolean.TRUE.equals(left) || Boolean.TRUE.equals(right);
             }
         }.scan(body, null));
+    }
+
+    /** Summarize a cookie-name lookup whose first match assigns a local and exits the loop. */
+    private List<State> firstMatchingCookie(TreePath path, EnhancedForLoopTree loop, List<State> states, int depth) {
+        var branch = child(path, loop.getStatement());
+        if (branch.getLeaf() instanceof BlockTree block && block.getStatements().size() == 1) {
+            branch = child(branch, block.getStatements().get(0));
+        }
+        var variable = trees.getElement(child(path, loop.getVariable()));
+        if (variable == null || !CommandEvidenceProbe.isCookie(variable.asType().toString())
+                || !(branch.getLeaf() instanceof IfTree guard) || guard.getElseStatement() != null
+                || !(guard.getThenStatement() instanceof BlockTree matched) || matched.getStatements().size() != 2
+                || !(matched.getStatements().get(1) instanceof BreakTree stop) || stop.getLabel() != null
+                || !(matched.getStatements().get(0) instanceof ExpressionStatementTree update)
+                || !(update.getExpression() instanceof AssignmentTree assignment)
+                || !(assignment.getVariable() instanceof IdentifierTree)
+                || !matchesCookieName(child(branch, guard.getCondition()), variable)) return null;
+        var updatePath = child(child(branch, matched), update);
+        var target = trees.getElement(child(child(updatePath, assignment), assignment.getVariable()));
+        if (target == null || (target.getKind() != ElementKind.LOCAL_VARIABLE && target.getKind() != ElementKind.PARAMETER)) {
+            return null;
+        }
+
+        var exits = new ArrayList<State>();
+        for (var current : states) {
+            var cookies = value(child(path, loop.getExpression()), current, depth - 1);
+            if (cookies.data() != Input.COOKIES) {
+                current.forget();
+                exits.add(current);
+                continue;
+            }
+            var condition = child(branch, guard.getCondition());
+            var noMatch = current.copy();
+            noMatch.conditions.add(new Condition(condition, false));
+            noMatch.assign(target, noMatch.variables.getOrDefault(target, Value.unknown()).at(condition));
+            exits.add(noMatch);
+
+            current.variables.put(variable, cookies.withData(Input.COOKIE).at(path));
+            current.conditions.add(new Condition(condition, true));
+            for (var found : step(updatePath, List.of(current), null, depth - 1)) {
+                found.assign(target, found.variables.getOrDefault(target, Value.unknown()).at(condition));
+                found.variables.remove(variable);
+                exits.add(found);
+            }
+        }
+        return exits.size() <= MAX_STATES ? exits : List.of(new State());
+    }
+
+    private boolean matchesCookieName(TreePath path, Element variable) {
+        path = unwrap(path);
+        if (!(path.getLeaf() instanceof MethodInvocationTree call) || call.getArguments().size() != 1
+                || !(call.getMethodSelect() instanceof MemberSelectTree select)
+                || !(trees.getElement(path) instanceof ExecutableElement method)
+                || !method.getEnclosingElement().toString().equals("java.lang.String")
+                || !method.getSimpleName().contentEquals("equals")) return false;
+        var receiver = unwrap(child(child(path, select), select.getExpression()));
+        var argument = unwrap(child(path, call.getArguments().get(0)));
+        if (receiver.getLeaf() instanceof LiteralTree literal && literal.getValue() instanceof String) {
+            return readsCookieName(argument, variable);
+        }
+        return argument.getLeaf() instanceof LiteralTree literal && literal.getValue() instanceof String
+            && readsCookieName(receiver, variable);
+    }
+
+    private boolean readsCookieName(TreePath path, Element variable) {
+        return path.getLeaf() instanceof MethodInvocationTree call && call.getArguments().isEmpty()
+            && call.getMethodSelect() instanceof MemberSelectTree select
+            && trees.getElement(path) instanceof ExecutableElement method
+            && CommandEvidenceProbe.isCookie(method.getEnclosingElement().toString())
+            && method.getSimpleName().contentEquals("getName")
+            && variable.equals(trees.getElement(unwrap(child(child(path, select), select.getExpression()))));
     }
 
     /** Retain paths that exit at the first two checks; widen the remaining iterations to unknown. */
@@ -926,11 +1002,16 @@ final class CommandLocalFlow {
                     case "getParameterValues" -> Input.PARAMETER_VALUES;
                     case "getParameterNames" -> Input.NAMES;
                     case "getHeaders" -> Input.HEADERS;
+                    case "getCookies" -> Input.COOKIES;
                     case "getQueryString" -> new InputText("", true, null, new QueryField(call, null));
                     default -> type(path, "java.lang.String")
                         ? new InputText("", true, name.equals("getParameter") ? "" : null) : null;
                 };
                 if (input != null) return new Value(input, Set.of(path), Set.of(path));
+            }
+            if (receiver.data() == Input.COOKIE && CommandEvidenceProbe.isCookie(owner)
+                    && name.equals("getValue") && args.isEmpty() && type(path, "java.lang.String")) {
+                return receiver.withData(new InputText("", true)).at(path);
             }
             if (owner.equals("java.util.Map") && receiver.data() == Input.MAP) {
                 if (name.equals("get")) return receiver.withData(Input.ARRAY).at(path);

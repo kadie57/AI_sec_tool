@@ -82,6 +82,36 @@ class Example {
         self.assertEqual(factory["initializer"], {"file_id": "F0", "line": 12})
         self.assertEqual(factory["direct_returns"], [{"file_id": "F0", "line": 15, "allocated_type": "Example.Copy"}])
 
+    def test_fixed_factory_targets_must_all_prove_the_sql_text(self):
+        source = """import java.sql.Statement;
+class Example {
+  interface Formatter { String format(String value); }
+  static class Copy implements Formatter {
+    public String format(String value) { return value; }
+  }
+  static class Fallback implements Formatter {
+    public String format(String value) { RETURN_VALUE }
+  }
+  static Formatter create() {
+    if (System.nanoTime() < 0) return new Copy();
+    return new Fallback();
+  }
+  void run(Statement sink) throws Exception {
+    Formatter formatter = create();
+    String text = formatter.format("fixed");
+    sink.execute("SELECT " + text);
+  }
+}
+"""
+        for body, expected in (("return new StringBuilder(value).toString();", "constant_sql_text"),
+                               ("return System.getProperty(value);", "unknown")):
+            with self.subTest(body=body):
+                result = self.probe(source.replace("RETURN_VALUE", body))
+                self.assertEqual(result["status"], expected)
+                if expected == "constant_sql_text":
+                    self.assertEqual([step["line"] for step in result["evidence"] if step["role"] == "factory_return_target"],
+                                     [11, 12])
+
     @unittest.skipUnless(CODEC_JAR.is_file(), "Commons Codec library is unavailable")
     def test_base64_roundtrip_preserves_fixed_origin_with_default_charset(self):
         result = self.probe("""import java.sql.Statement;

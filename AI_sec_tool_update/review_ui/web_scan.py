@@ -21,8 +21,10 @@ from .run_data import CATEGORIES, artifact, read_object
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEB_RUN = re.compile(r"web-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}")
+REVIEW_ID = re.compile(r"[a-f0-9]{32}")
 BENCHMARK_COMMIT = "a452b3aafd232245d0753e54eb243d6651f8ef96"
-ACTIVE = {"scan_queued", "build", "sonar_setup", "scanner", "sonar_task", "collecting", "review_queued", "evidence", "ollama"}
+REVIEW_ACTIVE = {"review_queued", "evidence", "ollama"}
+ACTIVE = {"scan_queued", "build", "sonar_setup", "scanner", "sonar_task", "collecting"} | REVIEW_ACTIVE
 PHASES = {
     "scan_queued": "Chờ quét", "build": "Sao lưu và biên dịch mã Java",
     "sonar_setup": "Thiết lập project SonarQube",
@@ -30,6 +32,7 @@ PHASES = {
     "collecting": "Thu thập cảnh báo SonarQube", "scan_ready": "Đã thu thập cảnh báo",
     "scan_failed": "Lỗi quét", "review_queued": "Chờ thẩm định", "evidence": "Đang dựng bằng chứng",
     "ollama": "Đang chờ phản hồi Qwen", "review_done": "Đã xử lý các cảnh báo đã chọn",
+    "review_stopping": "Đang dừng thẩm định", "review_stopped": "Đã dừng thẩm định",
     "review_failed": "Lỗi thẩm định", "interrupted": "Tiến trình bị gián đoạn",
 }
 
@@ -108,6 +111,10 @@ def lock_run(directory):
     return handle
 
 
+def review_stop_file(directory, review_id):
+    return directory / "reviews" / review_id / ".stop"
+
+
 def web_run(root, name):
     if not WEB_RUN.fullmatch(name):
         return None
@@ -118,7 +125,6 @@ def web_run(root, name):
     if meta.get("version") != 1:
         return None
     progress = read_object(artifact(directory, "progress.json"))
-    report = read_object(artifact(directory, "report.json"))
     phase = progress.get("phase", "scan_queued")
     if phase in ACTIVE:
         handle = lock_run(directory)
@@ -129,8 +135,13 @@ def web_run(root, name):
             if phase in ACTIVE:
                 progress = {**progress, "phase": "interrupted",
                             "error": "Tiến trình đã dừng. Kết quả đã lưu vẫn có thể xem lại."}
-    return {"name": name, "directory": directory, "meta": meta, "report": report,
-            "progress": progress, "active": progress.get("phase") in ACTIVE}
+    report = read_object(artifact(directory, "report.json"))
+    phase = progress.get("phase")
+    review_id = progress.get("review_id")
+    can_stop = bool(phase in REVIEW_ACTIVE and isinstance(review_id, str) and REVIEW_ID.fullmatch(review_id))
+    stopping = can_stop and review_stop_file(directory, review_id).is_file()
+    return {"name": name, "directory": directory, "meta": meta, "report": report, "progress": progress,
+            "active": phase in ACTIVE, "can_stop": can_stop, "stopping": stopping}
 
 
 def live_history(root):
@@ -163,22 +174,29 @@ def register(app, root):
             abort(404)
         return run
 
-    def start(directory, handle, phase, work, *, token="", selection=()):
+    def start(directory, handle, phase, work, *, token="", selection=(), review_id=None, stop_requested=None):
         current = phase
 
         def notify(stage, **fields):
             nonlocal current
             current = stage
-            save_json(directory / "progress.json", {"phase": stage, "selection": list(selection), **fields})
+            save_json(directory / "progress.json", {"phase": stage, "selection": list(selection),
+                                                    "review_id": review_id, **fields})
 
         def worker():
             with handle:
                 try:
-                    error = work(notify)
+                    error = None if stop_requested and stop_requested() else work(notify)
                     if error:
                         notify("scan_failed", failed_phase=current, error=error)
                     else:
-                        notify("review_done" if selection else "scan_ready")
+                        end = "review_done" if selection else "scan_ready"
+                        if stop_requested and stop_requested():
+                            report = read_object(directory / "report.json")
+                            if any(row["issue_id"] in selection and row["status"] == "pending"
+                                   for row in report.get("issues", [])):
+                                end = "review_stopped"
+                        notify(end)
                 except demo_cli.FAILURES as exc:
                     message = redact(str(exc))
                     if token:
@@ -281,11 +299,25 @@ def register(app, root):
         args = demo_cli.cli_parser().parse_args([str(directory / "sources"), "--out", str(directory), *profiles[profile][1]])
         args.benchmark_commit = report["scan"].get("benchmark_commit")
         batch = directory / "reviews" / uuid4().hex
+        stop_requested = review_stop_file(directory, batch.name).is_file
 
         def review(notify):
-            demo_cli.review_selected(args, ids, batch_directory=batch, notify=notify)
+            demo_cli.review_selected(args, ids, batch_directory=batch, notify=notify, stop_requested=stop_requested)
 
-        start(directory, handle, "review_queued", review, selection=ids)
+        start(directory, handle, "review_queued", review, selection=ids, review_id=batch.name,
+              stop_requested=stop_requested)
+        return jsonify(url=url_for("scan.detail", name=name)), 202
+
+    @routes.post("/<name>/review/stop")
+    def stop_review(name):
+        check_form_token(request.form)
+        run = require_run(name)
+        review_id = run["progress"].get("review_id")
+        if not run["can_stop"] or request.form.get("review_id") != review_id:
+            return jsonify(error="Lượt thẩm định này đã kết thúc hoặc đã được thay thế."), 409
+        marker = review_stop_file(run["directory"], review_id)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
         return jsonify(url=url_for("scan.detail", name=name)), 202
 
     app.register_blueprint(routes)

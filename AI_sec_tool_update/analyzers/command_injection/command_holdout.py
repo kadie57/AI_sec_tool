@@ -21,9 +21,11 @@ from analyzers.path_traversal.run_owasp_path_holdout import SONAR_URL, post, sca
 
 from .command_evidence_ids import EVIDENCE_PROFILE, EVIDENCE_PROMPT, EVIDENCE_SCHEMA, EVIDENCE_VERSION, evidence_schema
 from .command_focused_review import plan_focused_reviews
+from .command_project_flow import prepare_project_flows
 from .command_support import load_support, stage_support
 from .run_command_review import (
     CONTEXTUAL_LAYOUT, RULES, VERSION, assess, load_collection, load_labels, plan_requests, prepare_evidence, score_reviews,
+    write_evidence,
 )
 
 
@@ -207,7 +209,7 @@ def collect(plan, sources, jars, classes, output, token):
     return issues
 
 
-def evaluate(plan, sources, reference, support, output, issues, timeout):
+def evaluate(plan, sources, reference, support, output, issues, timeout, *, joern_image_id=None):
     labels = {sample: row["real_vulnerability"] for sample, row in read(reference)["labels"].items()}
     warned = {Path(issue["component"]).stem for issue in issues if issue["rule"] in RULES}
     coverage = Counter(("TP" if labels[sample] else "FP") if sample in warned else ("FN" if labels[sample] else "TN")
@@ -220,6 +222,10 @@ def evaluate(plan, sources, reference, support, output, issues, timeout):
         _, label_hash = load_labels(reference, scan, rows)
         evidence = prepare_evidence(rows, output / "evidence", plan["support_classpath"], value_evidence=True,
                                     support=support)
+        if joern_image_id:
+            report["joern"] = prepare_project_flows(rows, sources, scan["source_hashes"], plan["support_classpath"],
+                                                    support, evidence.parent / "joern", joern_image_id)
+            write_evidence(rows, evidence.parent)
         base = plan_requests(rows, CONTEXTUAL_LAYOUT)
         candidates = {issue: {"assessment": {"verdict": "UNKNOWN"}} for issue in rows}
         items, entries = plan_focused_reviews(base, candidates, evidence_schema, use_evidence_ids=True,
@@ -232,6 +238,7 @@ def evaluate(plan, sources, reference, support, output, issues, timeout):
             "state": "COMPLETED", "analysis_id": scan["analysis_id"], "version": VERSION,
             "evidence_layout": CONTEXTUAL_LAYOUT, "evidence_sha256": config["evidence_sha256"],
             "collection_hashes": hashes, "issue_count": len(rows),
+            **({"joern": report["joern"]} if "joern" in report else {}),
         })
         deferred = [entry for entry in entries if not entry["selected"]]
         save_json(output / "review-plan.json", {**config, "selected": len(items), "deferred": len(deferred), "cases": entries})
@@ -269,6 +276,7 @@ def main():
         command.add_argument("holdout", type=Path)
         command.add_argument("--out", type=Path, required=True)
     run.add_argument("--timeout", type=int, default=900)
+    run.add_argument("--joern-image-id", help="Ảnh Joern cục bộ đã khóa bằng sha256.")
     args = parser.parse_args()
     output = args.out.resolve()
     if args.step == "freeze":
@@ -293,7 +301,7 @@ def main():
         return
     issues = collect(plan, sources, jars, classes, output / "collection", token)
     check_plan(holdout)
-    evaluate(plan, sources, reference, support, output, issues, args.timeout)
+    evaluate(plan, sources, reference, support, output, issues, args.timeout, joern_image_id=args.joern_image_id)
 
 
 if __name__ == "__main__":

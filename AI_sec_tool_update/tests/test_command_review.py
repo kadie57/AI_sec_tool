@@ -7,9 +7,10 @@ import unittest
 
 from analyzers.command_injection.command_evidence_ids import EVIDENCE_VERSION, evidence_schema
 from analyzers.command_injection.command_focused_review import plan_focused_reviews
+from analyzers.command_injection.command_review_proof import diagnose_unknown, evidence_gaps, explain_gap
 from analyzers.command_injection.command_support import bind_child_environment
 from analyzers.command_injection.run_command_review import (
-    CONTEXTUAL_LAYOUT, assess, command_schema, load_collection, plan_requests, prepare_evidence,
+    CONTEXTUAL_LAYOUT, assess, command_schema, contextual_evidence, load_collection, plan_requests, prepare_evidence,
 )
 from common.run_io import save_json
 
@@ -89,6 +90,10 @@ class CommandCitationTest(unittest.TestCase):
         self.assertEqual(wrong_polarity["assessment"]["verdict"], "UNKNOWN")
         self.assertEqual(wrong_polarity["evidence_validation"]["status"], "conflicted")
         self.assertEqual(wrong_polarity["evidence_validation"]["path_ids"], ["P2"])
+        live_conflict = self.response("LIKELY_FP", [warning, shared], "P1")
+        assess(live_conflict, self.row(constant, tainted), enforce_evidence=True)
+        self.assertEqual(live_conflict["assessment"]["verdict"], "UNKNOWN")
+        self.assertNotIn("review_flag", live_conflict["evidence_validation"])
 
         wrong_path = self.response("LIKELY_TP", [warning, shared], "P1")
         assess(wrong_path, self.row(constant, tainted))
@@ -243,6 +248,10 @@ class CommandCitationTest(unittest.TestCase):
         self.assertEqual(abstained["assessment"]["verdict"], "UNKNOWN")
         self.assertEqual(abstained["evidence_validation"]["review_flag"]["reason"],
                          "abstained_on_verified_child_execution")
+        live_abstained = self.evidence_response("UNKNOWN", ["E1"])
+        assess(live_abstained, focused, enforce_evidence=True)
+        self.assertEqual(live_abstained["assessment"]["verdict"], "UNKNOWN")
+        self.assertNotIn("review_flag", live_abstained["evidence_validation"])
 
     def test_fixed_evidence_exposes_the_branch_and_helper_return_and_preserves_unknown(self):
         path = command_path("P1", "fixed_text", "interpreter_text",
@@ -310,8 +319,96 @@ class CommandCitationTest(unittest.TestCase):
         self.assertIn("F0:3", abstained["assessment"]["explanation"])
 
 
+    def test_fp_verdict_conflict_uses_verified_path_instead_of_unrelated_gap(self):
+        proof = command_path("P1", "http_input_in_value", "interpreter_text", [reference(1)], [reference(2)])
+        proof["Sink"].update(role="argument", line=3)
+        unresolved = command_path("P2", "unresolved", "argument")
+        unresolved["Sink"]["role"] = "argument"
+        row = self.row(proof, unresolved)
+        row["source"]["lines"].extend(["start process", "transfer input"])
+        row["evidence_cards"] = {"E1": {"path_id": "P1", "operand": "interpreter_text",
+                                        "references": {"operand": [reference(2)], "configuration": [reference(3)],
+                                                       "process_start": [reference(4)],
+                                                       "value_transfer": [reference(5)]}}}
+        result = {"assessment": {"verdict": "UNKNOWN"}, "evidence_selection": {"evidence_ids": ["E1"]},
+                  "evidence_validation": {"reason": "input_path_reaches_execution_operand", "path_ids": ["P1"]}}
+        diagnosis = diagnose_unknown(row, result)
+        self.assertEqual(diagnosis["status"], "model_conflicts_with_verified_path")
+        self.assertEqual(diagnosis["gaps"], [])
+        self.assertIn("Qwen chọn LIKELY_FP", diagnosis["explanation"])
+        for line in range(1, 6):
+            self.assertIn(f"F0:{line}", diagnosis["explanation"])
+
+    def test_environment_gap_names_child_read_without_binding_the_envp_entry(self):
+        child_path = "src/main/resources/fixture.sh"
+        helpers = [{"file_id": "F1", "path": "Loader.java", "lines": ["lookup fixture"]},
+                   {"file_id": "F2", "path": child_path, "lines": ["#!/bin/sh", 'echo "$OUTPUT"']}]
+        value = {"argument_line": 2, "role": "environment", "effect": "environment", "operand_index": 1,
+                 "environment_index": 0, "argv_index": None, "origin": "http_input_in_value",
+                 "source_lines": [1], "step_lines": [1, 2], "environment_gap": "environment_entry_name_unverified",
+                 "child_program_candidates": [child_path]}
+        context = contextual_evidence({"anchors": [{"role": "runtime_vector_exec", "line": 3, "command_values": [value]}],
+                                       "environment_analysis": "pinned_child_v1"}, helpers,
+                                      [("Loader.java", 1, child_path)])
+        row = self.row()
+        row.update(review_context=context, helpers=helpers)
+        gap, = evidence_gaps(row)
+        self.assertEqual(gap["reason"], "environment_entry_name_unverified")
+        self.assertNotIn("child_environment_uses", context["paths"][0])
+        self.assertIn("OUTPUT tại F2:2", explain_gap(gap))
+
+
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17 is required")
 class CommandReviewTest(unittest.TestCase):
+    def test_cookie_lookup_preserves_input_and_default_through_helper_to_builder_slot(self):
+        body = """package javax.servlet.http;
+import java.net.URLDecoder;
+class Cookie {
+    String getName() { return null; }
+    String getValue() { return null; }
+}
+interface HttpServletRequest { Cookie[] getCookies(); }
+class Example {
+    void inspect(HttpServletRequest request) throws Exception {
+        Cookie[] cookies = request.getCookies();
+        String text = "default";
+        if (cookies != null) {
+            for (Cookie cookie : cookies) {
+                if (cookie.getName().equals("fixture")) {
+                    text = URLDecoder.decode(cookie.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+        String value = choose(text);
+        String[] args = {"sh", "-c", "echo " + value};
+        ProcessBuilder builder = new ProcessBuilder(args);
+        builder.start();
+    }
+    private static String choose(String text) {
+        int offset = 106;
+        return (7 * 42) - offset > 200 ? "fixed" : text;
+    }
+}
+"""
+        source = {"file_id": "F0", "path": "Example.java", "sha256": sha256(body.encode()).hexdigest(),
+                  "lines": body.splitlines()}
+        row = {"alert": {"issue_id": "case", "start_line": 22, "end_line": 22},
+               "scanner_api": None, "source": source}
+        with TemporaryDirectory() as work:
+            prepare_evidence({"case": row}, Path(work) / "evidence", [], value_evidence=True)
+        java = row["java_evidence"]
+        self.assertEqual([read["method"] for read in java["http_reads_in_scope"]], ["getCookies"])
+        anchor, = java["anchors"]
+        text_values = [value for value in anchor["command_values"] if value["argv_index"] == 2]
+        self.assertEqual({value["origin"] for value in text_values}, {"fixed_text", "http_input_in_value"})
+        incoming, = [value for value in text_values if value["origin"] == "http_input_in_value"]
+        self.assertEqual(incoming["source_lines"], [10])
+        self.assertEqual(incoming["argument_line"], 21)
+        self.assertEqual(incoming["effect"], "interpreter_text")
+        self.assertTrue({14, 15, 26, 27} <= set(incoming["step_lines"]))
+        self.assertEqual(contextual_evidence(java)["execution"]["line"], 23)
+
     def test_effective_builder_command_stops_at_replacement_or_mutation(self):
         body = """class Example {
     void inspect() throws Exception {
@@ -503,6 +600,7 @@ class Example {
                 self.assertEqual(env["origin"], "http_input_in_value")
                 self.assertEqual(env.get("environment_control"), expected)
                 self.assertEqual(env.get("child_programs"), [name] if expected else None)
+                self.assertEqual(env.get("child_program_candidates"), None if expected else [name])
 
     def test_runtime_operands_require_a_pinned_resource_and_no_directory_writer(self):
         body = """import java.io.File;

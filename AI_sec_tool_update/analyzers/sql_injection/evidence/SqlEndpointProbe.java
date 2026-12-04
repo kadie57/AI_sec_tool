@@ -7,6 +7,7 @@ import java.util.function.BiConsumer;
 import javax.lang.model.element.*;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.util.Elements;
+import javax.lang.model.util.Types;
 import javax.tools.*;
 
 /** Attribute calls in a supplied Java snapshot without running or generating application code. */
@@ -34,6 +35,7 @@ class SqlEndpointProbe {
 
     final Trees trees;
     final Elements elements;
+    final Types types;
     final Map<CompilationUnitTree, String> units;
     final List<Call> calls = new ArrayList<>();
     private final Set<Element> reassigned = new HashSet<>();
@@ -66,9 +68,10 @@ class SqlEndpointProbe {
         }
     }
 
-    private SqlEndpointProbe(Trees trees, Elements elements, Map<CompilationUnitTree, String> units) {
+    private SqlEndpointProbe(Trees trees, Elements elements, Types types, Map<CompilationUnitTree, String> units) {
         this.trees = trees;
         this.elements = elements;
+        this.types = types;
         this.units = units;
     }
 
@@ -218,7 +221,7 @@ class SqlEndpointProbe {
             var units = new LinkedHashMap<CompilationUnitTree, String>();
             for (var unit : task.parse()) units.put(unit, files.get(Path.of(unit.getSourceFile().toUri())));
             task.analyze();
-            var probe = new SqlEndpointProbe(Trees.instance(task), task.getElements(), units);
+            var probe = new SqlEndpointProbe(Trees.instance(task), task.getElements(), task.getTypes(), units);
             var scanner = probe.new Scan();
             for (var unit : units.keySet()) scanner.scan(unit, null);
             long errors = diagnostics.getDiagnostics().stream().filter(d -> d.getKind() == Diagnostic.Kind.ERROR).count();

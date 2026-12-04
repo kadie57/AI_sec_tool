@@ -41,6 +41,16 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+class CitationOutsideEvidence(ValueError):
+    def __init__(self, citations):
+        super().__init__("Citation outside provided code or blank")
+        self.citations = citations
+
+
+class InsufficientCitations(ValueError):
+    pass
+
+
 def validate(data, row, *, bind_warning_citation=False):
     if not isinstance(data, dict) or set(data) != set(SCHEMA["required"]):
         raise ValueError("Invalid JSON fields")
@@ -50,15 +60,21 @@ def validate(data, row, *, bind_warning_citation=False):
         raise ValueError("Invalid verdict or citations")
     files = {f["file_id"]: f["lines"] for f in (row["source"], *row["helpers"])}
     refs = set()
+    outside_evidence = []
     for ref in data["citations"]:
         if (not isinstance(ref, dict) or set(ref) != {"file_id", "line"}
                 or not isinstance(ref["file_id"], str)):
             raise ValueError("Invalid citation")
         line = ref["line"]
-        lines = files.get(ref["file_id"], [])
-        if type(line) != int or not 1 <= line <= len(lines) or not lines[line-1].strip():
+        if type(line) != int:
             raise ValueError("Citation outside provided code or blank")
-        refs.add((ref["file_id"], line))
+        lines = files.get(ref["file_id"], [])
+        if 1 <= line <= len(lines) and lines[line - 1].strip():
+            refs.add((ref["file_id"], line))
+        else:
+            outside_evidence.append(ref)
+    if outside_evidence:
+        raise CitationOutsideEvidence(outside_evidence)
     if data["verdict"] == "UNKNOWN":
         return data
     a = row["alert"]
@@ -70,8 +86,35 @@ def validate(data, row, *, bind_warning_citation=False):
             warning = {"file_id": "F0", "line": line}
             return {**data, "citations": [warning, *data["citations"]]}
     if len(refs) < 2 or not has_warning:
-        raise ValueError("Decisive verdict needs warning line and supporting evidence")
+        raise InsufficientCitations("Decisive verdict needs warning line and supporting evidence")
     return data
+
+
+def inconclusive_assessment(assessment, explanation):
+    return {**assessment, "verdict": "UNKNOWN", "explanation": explanation}
+
+
+def validate_review_citations(data, row, *, bind_warning_citation=False):
+    try:
+        assessment = validate(data, row, bind_warning_citation=bind_warning_citation)
+        alert = row["alert"]
+        if assessment["verdict"] != "UNKNOWN" and not any(
+            ref["file_id"] != "F0" or not alert["start_line"] <= ref["line"] <= alert["end_line"]
+            for ref in data["citations"]
+        ):
+            raise InsufficientCitations("Decisive verdict needs independent supporting evidence")
+        return assessment, None
+    except CitationOutsideEvidence as exc:
+        locations = ", ".join(f"{ref['file_id']}:{ref['line']}" for ref in exc.citations)
+        assessment = inconclusive_assessment(
+            data, f"Chưa đủ căn cứ chốt nhãn vì gói bằng chứng không có nội dung tại {locations}.",
+        )
+        assessment["citations"] = [ref for ref in data["citations"] if ref not in exc.citations]
+        return assessment, "citation_outside_evidence"
+    except InsufficientCitations:
+        return inconclusive_assessment(
+            data, "Chưa đủ căn cứ chốt nhãn vì phản hồi thiếu dòng cảnh báo hoặc dòng mã hỗ trợ.",
+        ), "insufficient_citations"
 
 
 def decode_response(result):
@@ -86,7 +129,8 @@ def decode_response(result):
 
 
 def run_requests(items, output, timeout, config, system, schema, assess, *, dry_run=False,
-                 expected_model_digest=None, reused_results=None, stop_on_connection_error=False, on_result=None):
+                 expected_model_digest=None, reused_results=None, stop_on_connection_error=False, on_result=None,
+                 stop_requested=None):
     reused_results = reused_results or {}
     if (dry_run and reused_results) or not reused_results.keys() <= items.keys():
         raise ValueError("Saved responses do not belong to this run.")
@@ -102,6 +146,8 @@ def run_requests(items, output, timeout, config, system, schema, assess, *, dry_
         index.append({"issue_id": key, "alert": row["alert"], "source": row["source"]["sha256"],
                       "request_sha256": digest(req)})
     config["cases"] = index
+    if stop_requested and stop_requested():
+        return
     if not dry_run:
         session = requests.Session()
         session.trust_env = False
@@ -121,6 +167,8 @@ def run_requests(items, output, timeout, config, system, schema, assess, *, dry_
         if key in reused_results:
             write(output / f"case-{n:04d}.json", reused_results[key])
     for n, (key, (row, req)) in enumerate(items.items(), 1):
+        if stop_requested and stop_requested():
+            break
         if key in reused_results:
             continue
         dest = output / f"case-{n:04d}.json"

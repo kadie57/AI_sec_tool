@@ -2,8 +2,10 @@
 <div data-scan-content data-active="{{ 'yes' if run.active else 'no' }}">
   <section class="panel scan-status" aria-labelledby="scan-status-title">
     <div role="status" aria-live="polite">
-      <h2 id="scan-status-title">{{ phase_labels[phase] }}{% if run.progress.cwe %} · {{ categories[run.progress.cwe] }}{% endif %}</h2>
+      <h2 id="scan-status-title">{{ phase_labels['review_stopping' if run.stopping else phase] }}{% if run.progress.cwe %} · {{ categories[run.progress.cwe] }}{% endif %}</h2>
       {% if selection %}<p>{{ done }}/{{ selection|length }} cảnh báo đã chọn đã có kết quả hoặc trạng thái lỗi.</p>{% endif %}
+      {% if run.stopping %}<p class="muted">Đang chờ bước hiện tại hoàn tất.</p>{% endif %}
+      {% if phase == 'review_stopped' %}<p class="muted">Kết quả đã xử lý được giữ lại. Bạn có thể thẩm định tiếp các cảnh báo còn lại.</p>{% endif %}
       {% if report.scan and report.scan.state == 'COLLECTED' %}
         {% if label_score.scored %}
           <p><strong>Khớp nhãn OWASP {{ label_score.matched }} / {{ label_score.scored }}</strong>
@@ -17,6 +19,14 @@
       {% endif %}
     </div>
     {% if run.active %}<progress {% if selection %}value="{{ done }}" max="{{ selection|length }}"{% endif %} aria-label="Tiến độ lượt phân tích"></progress>{% endif %}
+    {% if run.can_stop and not run.stopping %}
+    <form data-stop-review method="post" action="{{ url_for('scan.stop_review', name=run.name) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="review_id" value="{{ run.progress.review_id }}">
+      <button class="scan-stop" type="submit">Dừng thẩm định</button>
+      <p class="scan-error" role="alert" data-form-error hidden></p>
+    </form>
+    {% endif %}
     <dl class="scan-provenance">
       <dt>Biên dịch</dt><dd>{{ build_profile }}</dd>
       {% if report.scan %}
@@ -45,6 +55,18 @@
       <div><h2>Cảnh báo SonarQube</h2><p>{{ report.total_findings }} cảnh báo · {{ report.outside_scope }} ngoài phạm vi thẩm định</p></div>
       <button class="scan-primary" type="submit" disabled>Thẩm định cảnh báo đã chọn</button>
     </div>
+    {% if not run.active and rows|selectattr('supported')|selectattr('status', 'equalto', 'pending')|list %}
+    <fieldset class="scan-selection">
+      <legend>Chọn nhanh theo nhóm</legend>
+      <div>
+        <label><input type="checkbox" data-select-cwe="" disabled> Tất cả</label>
+        {% for cwe, category in categories.items() %}
+        <label><input type="checkbox" data-select-cwe="{{ cwe }}" disabled> {{ category }}</label>
+        {% endfor %}
+        <span class="muted" data-selection-count role="status">Đã chọn 0 cảnh báo</span>
+      </div>
+    </fieldset>
+    {% endif %}
     <p class="scan-error scan-form-message" role="alert" data-form-error hidden></p>
     <div class="table-wrap">
       <table class="scan-alerts">

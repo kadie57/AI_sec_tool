@@ -26,6 +26,9 @@ class SqlValueEvidence {
     private static final int MAX_COLLECTION_ENTRIES = 16;
     private static final String REQUEST_INDEPENDENT_TEXT = "request_independent_sql_text";
     private static final String NONNULL_INPUT = "symbolic_nonnull_string_argument";
+    private static final Set<String> VALUE_BLOCKERS = Set.of(
+        "loop_local_values_invalidated", "runtime_if_merges_assignments", "call_result_not_modeled",
+        "helper_target_unresolved", "factory_target_value_unresolved", "runtime_switch_selector");
     private static final Set<Tree.Kind> WRITE_EXPRESSIONS = EnumSet.of(
         Tree.Kind.ASSIGNMENT, Tree.Kind.AND_ASSIGNMENT, Tree.Kind.OR_ASSIGNMENT, Tree.Kind.XOR_ASSIGNMENT,
         Tree.Kind.PLUS_ASSIGNMENT, Tree.Kind.MINUS_ASSIGNMENT, Tree.Kind.MULTIPLY_ASSIGNMENT,
@@ -60,6 +63,7 @@ class SqlValueEvidence {
     private static final Outcome UNSUPPORTED = new Outcome(Transfer.UNSUPPORTED, UNKNOWN);
 
     private final SqlEndpointProbe probe;
+    private final PathFactoryDispatch factories;
     private final Map<Tree, SqlEndpointProbe.Call> calls = new IdentityHashMap<>();
     private final Map<Element, Boolean> collectionUses = new HashMap<>();
     private int remaining = BUDGET;
@@ -67,7 +71,26 @@ class SqlValueEvidence {
 
     private SqlValueEvidence(SqlEndpointProbe probe) {
         this.probe = probe;
+        factories = new PathFactoryDispatch(probe.trees, probe.types, probe.elements, probe.units, factoryProperties());
         for (var call : probe.calls) calls.put(call.tree(), call);
+    }
+
+    private static Map<String, PathFactoryDispatch.Property> factoryProperties() {
+        var input = System.getProperty("sql.evidence.factoryProperties");
+        var properties = new HashMap<String, PathFactoryDispatch.Property>();
+        if (input == null) return properties;
+        try {
+            for (var row : Files.readAllLines(Path.of(input))) {
+                var fields = row.split("\t", -1);
+                var property = new PathFactoryDispatch.Property(fields[1], Long.parseLong(fields[2]), fields[3]);
+                if (properties.putIfAbsent(fields[0], property) != null) {
+                    throw new IllegalArgumentException("Duplicate factory resource property");
+                }
+            }
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+        return properties;
     }
 
     public static void main(String[] args) throws Exception {
@@ -483,7 +506,7 @@ class SqlValueEvidence {
             return readCollection(path, operation, receiverValue, index);
         }
         var definition = probe.trees.getPath(call.target());
-        if (checkingDispatch && call.owner().equals("java.lang.StringBuilder") && call.name().equals("toString")
+        if (call.owner().equals("java.lang.StringBuilder") && call.name().equals("toString")
                 && method.getArguments().isEmpty() && method.getMethodSelect() instanceof MemberSelectTree member) {
             var receiver = unparenthesized(child(child(path, member), member.getExpression()));
             if (receiver.getLeaf() instanceof NewClassTree created && created.getClassBody() == null
@@ -492,7 +515,9 @@ class SqlValueEvidence {
                     && constructor.getParameters().size() == 1
                     && constructor.getParameters().get(0).asType().toString().equals("java.lang.String")) {
                 var input = expression(child(receiver, created.getArguments().get(0)), env, depth);
-                if (input.status().equals(NONNULL_INPUT)) return input.with(step(path, "string_builder_copy"));
+                if (!fixedStrings(input).isEmpty() || (checkingDispatch && input.status().equals(NONNULL_INPUT))) {
+                    return input.with(step(path, "string_builder_copy"));
+                }
             }
         }
         if (call.readsRequest() && definition == null
@@ -516,22 +541,58 @@ class SqlValueEvidence {
                 return literal(path, string.equals(other)).with(receiver.steps()).with(argument.steps());
             }
         }
-        if (depth >= MAX_HELPER_DEPTH || definition == null || !probe.units.containsKey(definition.getCompilationUnit())
+        if (depth >= MAX_HELPER_DEPTH) return unknownAt(path, "call_result_not_modeled");
+        if (fixedDispatch(call)) return invokeHelper(path, method, call.target(), env, depth);
+        var local = probe.stableLocal(call.receiver());
+        if (local != null && local.getInitializer() != null && env.containsKey(call.receiver())) {
+            var site = unparenthesized(child(probe.trees.getPath(call.receiver()), local.getInitializer()));
+            var initializer = calls.get(site.getLeaf());
+            if (initializer != null) {
+                var receiver = factories.factory(initializer.target());
+                if (receiver != null) return invokeFactoryTarget(path, method, call.target(), site, receiver, env, depth);
+            }
+        }
+        return unknownAt(path, definition == null ? "call_result_not_modeled" : "helper_target_unresolved");
+    }
+
+    private Value invokeHelper(TreePath path, MethodInvocationTree method, ExecutableElement target,
+                               Map<Element, Value> env, int depth) {
+        var definition = probe.trees.getPath(target);
+        if (definition == null || !probe.units.containsKey(definition.getCompilationUnit())
                 || !(definition.getLeaf() instanceof MethodTree helper) || helper.getBody() == null) {
             return unknownAt(path, "call_result_not_modeled");
         }
-        if (!fixedDispatch(call)) return unknownAt(path, "helper_target_unresolved");
-        var parameters = call.target().getParameters();
-        if (parameters.size() != method.getArguments().size() || call.target().isVarArgs()) return UNKNOWN;
+        var parameters = target.getParameters();
+        if (parameters.size() != method.getArguments().size() || target.isVarArgs()) return UNKNOWN;
         var arguments = new HashMap<Element, Value>();
         for (int i = 0; i < parameters.size(); i++) {
             var parameter = parameters.get(i);
             arguments.put(parameter, convert(expression(child(path, method.getArguments().get(i)), env, depth), parameter.asType().toString()));
         }
         var result = execute(child(definition, helper.getBody()), arguments, List.of(), depth + 1);
-        var value = result.transfer() == Transfer.RETURN ? convert(result.value(), call.target().getReturnType().toString())
+        var value = result.transfer() == Transfer.RETURN ? convert(result.value(), target.getReturnType().toString())
             : UNKNOWN.with(result.value().steps());
         return value.with(step(path, "helper_call"));
+    }
+
+    private Value invokeFactoryTarget(TreePath path, MethodInvocationTree method, ExecutableElement target, TreePath site,
+                                      PathFactoryDispatch.Receiver receiver, Map<Element, Value> env, int depth) {
+        var values = new LinkedHashSet<String>();
+        var facts = new ArrayList<>(step(site, "factory_call"));
+        receiver.evidence().forEach(ref -> facts.add(new Step(ref.file(), ref.line(), ref.role())));
+        for (var type : receiver.types()) {
+            var implementation = factories.methodOn(type, target);
+            if (implementation == null) return unknownAt(path, "helper_target_unresolved");
+            var value = invokeHelper(path, method, implementation, env, depth);
+            var texts = fixedStrings(value);
+            if (texts.isEmpty()) return UNKNOWN.with(value.steps()).with(step(path, "factory_target_value_unresolved"));
+            values.addAll(texts);
+            facts.addAll(value.steps());
+        }
+        var value = fixedValue(values);
+        if (value.isUnknown()) return value;
+        if (values.size() > 1) facts.addAll(step(path, "fixed_values_from_branches"));
+        return value.with(facts);
     }
 
     private boolean fixedDispatch(SqlEndpointProbe.Call call) {
@@ -665,7 +726,9 @@ class SqlValueEvidence {
         if (Objects.equals(left, right)) return left;
         var first = fixedStrings(left);
         var second = fixedStrings(right);
-        if (first.isEmpty() || second.isEmpty()) return unknownAt(branch, "runtime_if_merges_assignments");
+        if (first.isEmpty() || second.isEmpty()) {
+            return UNKNOWN.with(left.steps()).with(right.steps()).with(step(branch, "runtime_if_merges_assignments"));
+        }
         var choices = new LinkedHashSet<>(first);
         choices.addAll(second);
         return fixedValue(choices).with(left.steps()).with(right.steps()).with(step(branch, "fixed_values_from_branches"));
@@ -1043,7 +1106,9 @@ class SqlValueEvidence {
                 var declared = probe.trees.getPath(variable);
                 if (declared != null) facts = result.with(step(declared, "sql_argument_variable_declaration")).steps();
             }
-            facts = facts.subList(Math.max(0, facts.size() - 10), facts.size());
+            var diagnostic = new LinkedHashSet<>(facts.stream().filter(ref -> VALUE_BLOCKERS.contains(ref.role())).limit(4).toList());
+            diagnostic.addAll(facts.subList(Math.max(0, facts.size() - 10), facts.size()));
+            facts = List.copyOf(diagnostic);
         }
         for (var fact : facts) SqlEndpointProbe.emit("E", sink.line(), sink.column(), fact.file(), fact.line(), fact.role());
         var dispatchSites = System.getProperty("sql.evidence.dispatchSites");

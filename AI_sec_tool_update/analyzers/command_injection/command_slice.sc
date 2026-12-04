@@ -25,9 +25,14 @@ import io.shiftleft.codepropertygraph.generated.nodes.{AstNode, CfgNode}
       // Java already attributed the sink. Bind an unresolved CPG call at a unique
       // source location with the same number of explicit Java arguments.
       val unresolved = "<unresolvedNamespace>." + row(4) + ":"
-      val useJavaLocation = typed.isEmpty && located.size == 1 &&
-        located.head.methodFullName.startsWith(unresolved) &&
-        located.head.start.argument.l.count(_.argumentIndex > 0) == row(7).toInt
+      val useJavaLocation = typed.isEmpty && located.size == 1 && located.headOption.exists { call =>
+        // JavaSrc lowers an unattributed constructor to an ANY.<init> call.
+        val unresolvedBuilder = row(6) == "java.lang.ProcessBuilder" && row(4) == "<init>" &&
+          call.methodFullName.startsWith("ANY.<init>:") &&
+          call.code.trim.matches("""(?s)new\s+(?:java\.lang\.)?ProcessBuilder\s*\(.*""")
+        (call.methodFullName.startsWith(unresolved) || unresolvedBuilder) &&
+          call.start.argument.l.count(_.argumentIndex > 0) == row(7).toInt
+      }
       val matches = if (useJavaLocation) located else typed
       val args = matches.iterator.argument(row(5).toInt).l
       if (group == "source" && useJavaLocation && args.size == 1)

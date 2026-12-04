@@ -36,8 +36,9 @@ BRANCH_ROLES = {
 }
 CALLER_ROLES = {"caller_argument", "callee_parameter"}
 COLLECTION_ROLES = {"collection_initialization", "collection_append", "collection_remove", "collection_put", "collection_read"}
-TRANSFORMATION_ROLES = {"string_to_bytes", "base64_encode", "base64_decode", "bytes_to_string"}
-VALUE_CHAIN_ROLES = CALLER_ROLES | COLLECTION_ROLES | TRANSFORMATION_ROLES | {"local_assignment", "helper_return", "helper_call",
+TRANSFORMATION_ROLES = {"string_to_bytes", "base64_encode", "base64_decode", "bytes_to_string", "string_builder_copy"}
+FACTORY_ROLES = {"factory_call", "factory_return_target", "factory_resource_target", "factory_reflective_class"}
+VALUE_CHAIN_ROLES = CALLER_ROLES | COLLECTION_ROLES | TRANSFORMATION_ROLES | FACTORY_ROLES | {"local_assignment", "helper_return", "helper_call",
                                                       "servlet_request_read", "string_concatenation"}
 VALUE_PROOF_ROLES = (BRANCH_ROLES - {"switch_selector"}) | CALLER_ROLES | {
     "local_assignment", "helper_return", "servlet_request_read", "collection_remove", "collection_read", "bytes_to_string",
@@ -58,7 +59,7 @@ def positions(value, file_id):
             yield from positions(nested, file_id)
 
 
-def verified_argument(selected, values, alert):
+def matched_argument(selected, values, alert):
     if (not values or values.get("status") != "evaluated"
             or values.get("scope") != "modeled_java_execution_up_to_the_reported_call"):
         return None
@@ -70,16 +71,21 @@ def verified_argument(selected, values, alert):
     argument, sink = arguments[0], sinks[0]
     call_line = sink.get("line")
     sql_argument = sink.get("argument")
-    if (argument.get("reason") != "bounded_java_evaluation"
-            or argument.get("status") not in {"constant_sql_text", "fixed_sql_alternatives",
-                                               "request_independent_sql_text", "external_input_contributes"}
-            or sink.get("role") != "sql_text" or sink.get("argument_index") != 1 or sink.get("file_id") != "F0"
+    if (sink.get("role") != "sql_text" or sink.get("argument_index") != 1 or sink.get("file_id") != "F0"
             or type(call_line) is not int or not alert["start_line"] <= call_line <= alert["end_line"]
             or not isinstance(sql_argument, dict) or sql_argument.get("file_id") != "F0"
             or argument.get("call") != {key: sink.get(key) for key in ("file_id", "line", "column")}
             or argument.get("sql_argument") != sql_argument):
         return None
     return argument
+
+
+def verified_argument(selected, values, alert):
+    argument = matched_argument(selected, values, alert)
+    if (argument and argument.get("reason") == "bounded_java_evaluation"
+            and argument.get("status") in {"constant_sql_text", "fixed_sql_alternatives",
+                                           "request_independent_sql_text", "external_input_contributes"}):
+        return argument
 
 
 def verified_display(argument, visible, files, *, structured=False):
@@ -125,6 +131,8 @@ def verified_display(argument, visible, files, *, structured=False):
     if "caller_argument" in refs and "callee_parameter" in refs:
         statement += (f" This finding is scoped to the modeled call from {refs['caller_argument']} "
                       f"through the parameter at {refs['callee_parameter']}.")
+    if "factory_resource_target" in refs:
+        statement += " Factory resolution covers the bundled classpath configuration and the modeled fallback returns."
 
     if structured:
         branch = [fact for fact in rendered_facts if fact["role"] in BRANCH_ROLES]
@@ -156,7 +164,8 @@ def verified_display(argument, visible, files, *, structured=False):
     return statement + (f" Relevant lines include {', '.join(details)}." if details else "")
 
 
-def render_path_snippets(evidence, *, verified_sink_note=False, structured_sink_evidence=False, helper_visibility=None):
+def render_path_snippets(evidence, *, verified_sink_note=False, structured_sink_evidence=False, helper_visibility=None,
+                         show_jdbc_value_gaps=False):
     """Return the display payload and the main-file lines visible for citation."""
     main_file = next((file for file in evidence["files"] if file["file_id"] == "F0"), None)
     if main_file is None:
@@ -169,11 +178,14 @@ def render_path_snippets(evidence, *, verified_sink_note=False, structured_sink_
     anchored = selected.get("anchored_paths") or {}
     anchored_paths = anchored.get("paths", [])
     value_argument = None
+    unresolved_argument = None
     dispatch_evidence = []
     if verified_sink_note or structured_sink_evidence:
         selected = selected.copy()
         values = selected.pop("jdbc_value_evidence", None)
         value_argument = verified_argument(selected, values, alert)
+        if show_jdbc_value_gaps and (matched := matched_argument(selected, values, alert)) and matched["status"] == "unknown":
+            unresolved_argument = matched
         dispatch_evidence = [group for argument in (values or {}).get("arguments", [])
                              for group in argument.get("dispatch_evidence", [])]
     visible = set()
@@ -285,6 +297,14 @@ def render_path_snippets(evidence, *, verified_sink_note=False, structured_sink_
                            "search_limit_hit", "interpretation",
                        )})
     presented = {"paths": paths, "alert_excerpt": alert_excerpt, "supporting_excerpts": related}
+    if unresolved_argument:
+        steps = []
+        for ref in unresolved_argument["evidence"]:
+            shown = excerpt(ref["line"], ref["line"], file_id=ref["file_id"], repeat=(ref["line"],))
+            if shown:
+                steps.append({**ref, "code": shown[0]})
+        presented["jdbc_value_gap"] = {"call": unresolved_argument["call"], "sql_argument": unresolved_argument["sql_argument"],
+                                       "reason": unresolved_argument["reason"], "unresolved_trace": steps}
     if dispatch_evidence:
         presented["verified_dispatch_behavior"] = {
             "fact": "Each listed Java implementation returns its non-null String argument unchanged. "

@@ -37,6 +37,26 @@ def completed_response():
 
 
 class SqlReviewConsistencyTest(unittest.TestCase):
+    def test_live_conflict_returns_unknown_without_a_review_flag(self):
+        response = completed_response()
+        result = {"ollama_response": response.copy()}
+        assess_response(result, constant_query(), bind_warning_citation=True, enforce_evidence=True)
+        self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(result["assessment"]["citations"], json.loads(response["response"])["citations"])
+        self.assertEqual(result["ollama_response"], response)
+        self.assertIn("mâu thuẫn", result["assessment"]["explanation"])
+        self.assertNotIn("review_consistency", result)
+
+    def test_live_outside_citation_returns_unknown_and_keeps_valid_citations(self):
+        valid = {"file_id": "F0", "line": 2}
+        data = {"verdict": "LIKELY_FP", "explanation": "Ví dụ.",
+                "citations": [valid, {"file_id": "F0", "line": 8}]}
+        result = {"ollama_response": {**completed_response(), "response": json.dumps(data)}}
+        assess_response(result, constant_query(), bind_warning_citation=True, enforce_evidence=True)
+        self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
+        self.assertEqual(result["assessment"]["citations"], [valid])
+        self.assertEqual(result["evidence_gap"], "citation_outside_evidence")
+
     def test_keeps_model_output_and_cites_a_fixed_value(self):
         response = completed_response()
         result = {"ollama_response": response.copy()}

@@ -80,6 +80,9 @@ def _brief(row, candidates, reason, gaps=(), *, include_joern_summary=True):
             include(gap)
         for ref in gap.get("verified_source", []):
             include(ref)
+        for use in gap.get("child_environment_candidates", []):
+            include(use["program_lookup"])
+            include(use["reference"])
     resources = context.get("resource_candidates", []) if any(
         path["Sink"]["effect"] == "environment" and path["value_origin"] == "http_input_in_value"
         for path in candidates) else []

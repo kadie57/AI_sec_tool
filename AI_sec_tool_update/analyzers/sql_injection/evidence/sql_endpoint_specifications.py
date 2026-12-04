@@ -14,8 +14,10 @@ from common.run_io import run_command
 VERSION = "sql-endpoint-specifications-v2"
 PROBE = Path(__file__).with_name("SqlEndpointProbe.java")
 VALUE_PROBE = Path(__file__).with_name("SqlValueEvidence.java")
-VALUE_VERSION = "jdbc-value-evidence-v10"
+FACTORY_DISPATCH = Path(__file__).resolve().parents[2] / "path_traversal/evidence/PathFactoryDispatch.java"
+VALUE_VERSION = "jdbc-value-evidence-v11"
 MAX_SOURCES = 8
+PROPERTY_ENTRY = re.compile(r"[ \t]*([A-Za-z0-9_.-]+)[ \t]*=[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*")
 
 
 def parse_probe(stdout, bundle, selected, value_evidence=False, *, source_candidates=False):
@@ -197,6 +199,25 @@ def refresh_dispatch_evidence(row, dependencies, log):
     return before != [item.get("dispatch_evidence", []) for item in arguments]
 
 
+def stage_factory_properties(bundle, path):
+    rows = []
+    for file_id, file in bundle["files"].items():
+        if file["kind"] != "PROPERTIES" or not re.fullmatch(r"src/main/resources/[A-Za-z0-9_.-]+\.properties", file["path"]):
+            continue
+        name = Path(file["path"]).name
+        entries = {}
+        for number, line in enumerate(file["masked_source"].splitlines(), 1):
+            if not line.strip():
+                continue
+            match = PROPERTY_ENTRY.fullmatch(line)
+            if match is None or match[1] in entries:
+                break
+            entries[match[1]] = number, match[2]
+        else:
+            rows.extend(f"{name}:{key}\t{file_id}\t{number}\t{value}\n" for key, (number, value) in entries.items())
+    path.write_text("".join(rows), encoding="utf-8")
+
+
 def infer_specifications(item, bundle, selected, dependencies, log, *, value_evidence=False, source_candidates=False,
                          experimental_dispatch_evidence=False):
     """Use only the verified source bundle and explicitly provided local classpath."""
@@ -206,9 +227,12 @@ def infer_specifications(item, bundle, selected, dependencies, log, *, value_evi
         empty.mkdir()
         command = ["java", str(PROBE)]
         if value_evidence or source_candidates:
-            run_command(["javac", "--release", "17", "-proc:none", "-d", str(staging), str(PROBE), str(VALUE_PROBE)],
+            run_command(["javac", "--release", "17", "-proc:none", "-d", str(staging), str(PROBE), str(VALUE_PROBE),
+                         str(FACTORY_DISPATCH)],
                         log.with_name("java_value_probe_build.log"), 45, cwd=staging)
-            command = ["java"]
+            properties = staging / "factory-properties.tsv"
+            stage_factory_properties(bundle, properties)
+            command = ["java", f"-Dsql.evidence.factoryProperties={properties}"]
             if caller_ids := bundle.get("snapshot_callers"):
                 command.append("-Dsql.evidence.snapshotCallers=" + ",".join(caller_ids))
             if source_candidates:

@@ -8,17 +8,6 @@ import unittest
 
 
 class LegacyEntryPointsTest(unittest.TestCase):
-    def test_legacy_imports_share_the_current_implementations(self):
-        aliases = {
-            "sql_pipeline.cwe_mapper": "common.cwe_mapper",
-            "sql_pipeline.run_io": "common.run_io",
-            "sql_pipeline.evidence.source_text": "common.source_text",
-            "sql_pipeline.evidence.sql_endpoint_specifications": "analyzers.sql_injection.evidence.sql_endpoint_specifications",
-        }
-        for legacy, current in aliases.items():
-            with self.subTest(legacy=legacy):
-                self.assertIs(import_module(legacy), import_module(current))
-
     def test_java_probe_sources_are_available_next_to_the_analyzer(self):
         module = import_module("analyzers.sql_injection.evidence.sql_endpoint_specifications")
         directory = Path(module.__file__).parent

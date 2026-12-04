@@ -37,7 +37,7 @@ from common.sonar_collection import COLLECTION_VERSION, SonarClient
 
 
 CWES = ("CWE-89", "CWE-22", "CWE-78")
-SQL_PROFILE = sql_review.IRIS_CONTEXTUAL_VI_PROFILE
+SQL_PROFILE = sql_review.IRIS_VERIFIED_VALUE_VI_PROFILE
 DEMO_VERSION = "sonar-review-demo-v1"
 DEFAULT_IMAGE = "sha256:f47692f8334d2eeca9fc83395023773da566ce8397563ff7c66d34a23bfc75c4"
 # Completed owasp-cwe78-v10-paired-20261201-143938, prompt SHA-256 starts 059633adf135.
@@ -53,10 +53,13 @@ UNKNOWN cần nêu phần đã xác minh, tên hoặc vị trí của mắt xíc
 Trả JSON theo thứ tự evidence_ids, verdict, explanation. Giải thích ngắn bằng tiếng Việt. Không đưa payload.
 """
 COMMAND_BASELINE_PROFILE = "v10-baseline"
-COMMAND_DEFAULT_PROFILE = "role-crosscheck"
+COMMAND_VERIFIED_NEGATIVE_PROFILE = "role-crosscheck-verified-negative"
+COMMAND_DEFAULT_PROFILE = COMMAND_VERIFIED_NEGATIVE_PROFILE
 COMMAND_REVIEW_PROFILES = {
     COMMAND_BASELINE_PROFILE: (COMMAND_PROMPT, False),
-    COMMAND_DEFAULT_PROFILE: (command_evidence_ids.ROLE_PROMPT, True),
+    "role-crosscheck": (command_evidence_ids.ROLE_PROMPT, True),
+    "role-crosscheck-verified-path": (command_evidence_ids.VERIFIED_PATH_PROMPT, True),
+    COMMAND_VERIFIED_NEGATIVE_PROFILE: (command_evidence_ids.VERIFIED_NEGATIVE_PROMPT, True),
 }
 FAILURES = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
             requests.RequestException)
@@ -259,11 +262,14 @@ def sql_plan(args, collection, snapshot, output, libraries, jars):
                              joern_source_paths=True)
     sql_flow.run_project(base / "sql_evidence.jsonl", graph_collection, graph_snapshot, flow, jars=jars)
     items = sql_review.plan(flow / "sql_evidence.jsonl", prompt_profile=SQL_PROFILE,
-                            confirmed_jdbc_values_only=True, path_snippets=True, structured_sink_evidence=True)
+                            confirmed_jdbc_values_only=True, path_snippets=True, structured_sink_evidence=True,
+                            show_jdbc_value_gaps=True)
     config = sql_review.configuration(bind_warning_citation=True, prompt_profile=SQL_PROFILE)
+    config["show_jdbc_value_gaps"] = True
     config["evidence_version"] = read(flow / "manifest.json")["version"]
     system, schema = sql_review.PROMPT_PROFILES[SQL_PROFILE]
-    return config, items, system, schema, partial(sql_review.assess_response, bind_warning_citation=True), {}
+    assess = partial(sql_review.assess_response, bind_warning_citation=True, enforce_evidence=True)
+    return config, items, system, schema, assess, {}
 
 
 def path_plan(args, collection, snapshot, output, libraries, jars):
@@ -274,7 +280,8 @@ def path_plan(args, collection, snapshot, output, libraries, jars):
     config, items = path_review.plan(flow / "path_evidence.jsonl", path_review.GROUNDED_PROFILE,
                                      evidence_layout=path_review.CITATION_LAYOUT)
     config["evidence_version"] = path_flow.VALUE_PROJECT_VERSION
-    return config, items, path_review.GROUNDED_PROMPT, path_review.PATH_SCHEMA, path_review.assess_response, {}
+    assess = partial(path_review.assess_response, enforce_evidence=True)
+    return config, items, path_review.GROUNDED_PROMPT, path_review.PATH_SCHEMA, assess, {}
 
 
 def command_review_items(rows, *, system=COMMAND_PROMPT, crosscheck_joern=False):
@@ -286,6 +293,9 @@ def command_review_items(rows, *, system=COMMAND_PROMPT, crosscheck_joern=False)
         crosscheck_joern=crosscheck_joern,
     )
     return {key: (row, {**request, "system": system}) for key, (row, request) in items.items()}, entries
+
+
+assess_command_review = partial(command.assess, enforce_evidence=True)
 
 
 def command_plan(args, collection, snapshot, output, libraries, jars, *, profile=COMMAND_DEFAULT_PROFILE):
@@ -326,9 +336,9 @@ def command_plan(args, collection, snapshot, output, libraries, jars, *, profile
               "java_evidence_sha256": java_hash, "joern_status": joern["status"],
               "request_profile": command_evidence_ids.EVIDENCE_PROFILE, "prompt_profile": profile,
               "prompt_sha256": digest(system),
-              "schema_sha256": digest(command_evidence_ids.EVIDENCE_SCHEMA)}
+              "schema_sha256": digest(command_evidence_ids.EVIDENCE_SCHEMA), "evidence_failure_policy": "unknown"}
     deferred = {entry["issue_id"]: entry for entry in entries if not entry["selected"]}
-    return config, items, system, command_evidence_ids.evidence_schema, command.assess, deferred
+    return config, items, system, command_evidence_ids.evidence_schema, assess_command_review, deferred
 
 
 PLANNERS = dict(zip(CWES, (sql_plan, path_plan, command_plan)))
@@ -379,17 +389,15 @@ def attach_result(record, row, result, filename):
                   citations=[{**ref, "file": files[ref["file_id"]]} for ref in assessment["citations"]])
     if record["cwe"] == "CWE-78" and (diagnosis := diagnose_unknown(row, result)):
         record.update(explanation=diagnosis["explanation"], unknown_diagnosis=diagnosis)
-    for key in ("review_consistency", "evidence_validation", "model_verdict", "warning_citation_added",
-                "citation_audit", "joern_citations"):
+    for key in ("evidence_validation", "model_verdict", "warning_citation_added",
+                "citation_audit", "joern_citations", "evidence_gap"):
         if key in result:
             record[key] = result[key]
     evidence = record.get("evidence_validation", {})
     if evidence.get("status") in {"insufficient", "conflicted"}:
         record["evidence_gap"] = evidence.get("reason") or evidence["status"]
-    elif record.get("review_consistency", {}).get("status") == "REVIEW_REQUIRED":
-        record["evidence_gap"] = "sql_review_requires_manual_check"
     elif record["verdict"] == "UNKNOWN":
-        record["evidence_gap"] = "review_returned_unknown"
+        record.setdefault("evidence_gap", "review_returned_unknown")
     if record["cwe"] == "CWE-89" and (evidence := row.get("selected_evidence")):
         record["joern_displayed_paths"] = len(evidence.get("anchored_paths", {}).get("paths", []))
         if not evidence["endpoint_specifications"]["sinks"]:
@@ -401,7 +409,10 @@ def attach_result(record, row, result, filename):
             record.setdefault("evidence_gap", "file_operand_not_verified")
 
 
-def review_batch(args, snapshot, manifest, pairs, output, libraries, jars, *, notify=None, persist=None):
+def review_batch(args, snapshot, manifest, pairs, output, libraries, jars, *,
+                 notify=None, persist=None, stop_requested=None):
+    if stop_requested and stop_requested():
+        return
     output.mkdir(parents=True)
     collection = output / "collection"
     save_json(collection / "manifest.json", {**manifest, "issue_count": len(pairs)})
@@ -414,23 +425,30 @@ def review_batch(args, snapshot, manifest, pairs, output, libraries, jars, *, no
         if items.keys() & deferred.keys() or items.keys() | deferred.keys() != expected:
             raise ValueError("Số định danh trong kế hoạch không khớp cảnh báo đã định tuyến.")
     except FAILURES as error:
+        if stop_requested and stop_requested():
+            return
         if len(pairs) == 1:
             error_record(pairs[0][1], error)
         else:
             # No model request was sent. Isolate a failing input and keep the same full Java snapshot.
             log(f"      {cwe}: dựng gói chung lỗi, tách từng ca. {redact(str(error))}")
             for index, pair in enumerate(pairs, 1):
+                if stop_requested and stop_requested():
+                    break
                 review_batch(args, snapshot, manifest, [pair], output / "isolated" / f"{index:04d}", libraries, jars,
-                             notify=notify, persist=persist)
+                             notify=notify, persist=persist, stop_requested=stop_requested)
                 if persist:
                     persist()
         return
 
-    config.update(mode="live", analysis_id=manifest["analysis_id"], ce_task_id=manifest["ce_task_id"])
+    if stop_requested and stop_requested():
+        return
+    config.update(mode="live", evidence_failure_policy="unknown", analysis_id=manifest["analysis_id"],
+                  ce_task_id=manifest["ce_task_id"])
     for _, record in pairs:
         record["review_config"] = {key: config[key] for key in ("version", "prompt_profile", "evidence_layout",
                                                                "request_profile", "evidence_version", "prompt_sha256",
-                                                               "joern_status") if key in config}
+                                                               "joern_status", "show_jdbc_value_gaps") if key in config}
         if cwe == "CWE-78" and "joern_status" in config:
             key = record["issue_id"]
             if key in deferred:
@@ -444,8 +462,8 @@ def review_batch(args, snapshot, manifest, pairs, output, libraries, jars, *, no
         if entry := deferred.get(record["issue_id"]):
             record.update(status="insufficient_evidence", evidence_gap=entry["reason"],
                           explanation="Bộ phân tích Command chưa có đủ bằng chứng để gửi Qwen.")
-            if "gap_details" in entry:
-                record["evidence_details"] = entry["gap_details"]
+            if details := entry.get("gap_details"):
+                record.update(evidence_details=details, explanation=" ".join(details[:2]))
 
     log(f"      {cwe}: gửi {len(items)} cảnh báo cho {MODEL}, hoãn {len(deferred)}.")
     if not items:
@@ -467,14 +485,18 @@ def review_batch(args, snapshot, manifest, pairs, output, libraries, jars, *, no
         notify("ollama", cwe=cwe)
     try:
         options = {"on_result": accept} if persist else {}
+        if stop_requested:
+            options["stop_requested"] = stop_requested
         run_requests(items, folder, args.ollama_timeout, config, system, schema, assess, **options)
+        if persist:
+            return
         model, results = read_results(folder)
     except FAILURES as error:
+        if stop_requested and stop_requested():
+            return
         for record in active.values():
             if record["status"] == "pending":
                 error_record(record, error)
-        return
-    if persist:
         return
     filenames = {item["issue_id"]: folder / f"case-{index:04d}.json"
                  for index, item in enumerate(model["cases"], 1)}
@@ -544,12 +566,14 @@ def scan_run(args, token, *, notify=None, prepared_output=False):
               "source_root": str(source), "snapshot": str(snapshot), "collection": str(collection),
               "scan": manifest, "joern_image": args.joern_image, "issues": [], "by_cwe": {},
               "branch_profiles": {
-                  "CWE-89": {"prompt": SQL_PROFILE, "project_evidence": sql_flow.VERSION, "joern": True},
+                  "CWE-89": {"prompt": SQL_PROFILE, "prompt_sha256": digest(sql_review.PROMPT_PROFILES[SQL_PROFILE][0]),
+                             "project_evidence": sql_flow.VERSION, "joern": True},
                   "CWE-22": {"prompt": path_review.GROUNDED_PROFILE, "layout": path_review.CITATION_LAYOUT,
                              "project_evidence": path_flow.VALUE_PROJECT_VERSION, "joern": True},
                   "CWE-78": {"evidence": command.VERSION, "review": command_evidence_ids.EVIDENCE_VERSION,
                              "prompt_profile": COMMAND_DEFAULT_PROFILE,
-                             "prompt_sha256": digest(command_evidence_ids.ROLE_PROMPT), "joern": args.command_joern},
+                             "prompt_sha256": digest(COMMAND_REVIEW_PROFILES[COMMAND_DEFAULT_PROFILE][0]),
+                             "joern": args.command_joern},
               }}
     save_json(report_path, report)
     try:
@@ -589,7 +613,7 @@ def scan_run(args, token, *, notify=None, prepared_output=False):
     return report
 
 
-def review_selected(args, selected=None, *, batch_directory=None, notify=None):
+def review_selected(args, selected=None, *, batch_directory=None, notify=None, stop_requested=None):
     output = args.out.resolve(strict=True)
     report_path, collection, snapshot = output / "report.json", output / "collection", output / "sources"
     report = read(report_path)
@@ -615,10 +639,13 @@ def review_selected(args, selected=None, *, batch_directory=None, notify=None):
     requested = set(available) if selected is None else set(selected)
     destination = batch_directory or output
     args.command_joern_image = report["joern_image"]
+    if any(available[key]["cwe"] == "CWE-89" for key in requested):
+        branch = report.setdefault("branch_profiles", {}).setdefault("CWE-89", {})
+        branch.update(prompt=SQL_PROFILE, prompt_sha256=digest(sql_review.PROMPT_PROFILES[SQL_PROFILE][0]))
     if any(available[key]["cwe"] == "CWE-78" for key in requested):
         branch = report.setdefault("branch_profiles", {}).setdefault("CWE-78", {})
         branch.update(joern=args.command_joern, prompt_profile=COMMAND_DEFAULT_PROFILE,
-                      prompt_sha256=digest(command_evidence_ids.ROLE_PROMPT))
+                      prompt_sha256=digest(COMMAND_REVIEW_PROFILES[COMMAND_DEFAULT_PROFILE][0]))
 
     def persist():
         totals(report)
@@ -628,6 +655,8 @@ def review_selected(args, selected=None, *, batch_directory=None, notify=None):
     os.environ["JOERN_IMAGE"] = report["joern_image"]
     try:
         for cwe in CWES:
+            if stop_requested and stop_requested():
+                break
             pairs = [(issues[key], record) for key, record in available.items()
                      if key in requested and record["cwe"] == cwe]
             if pairs:
@@ -635,7 +664,8 @@ def review_selected(args, selected=None, *, batch_directory=None, notify=None):
                 if notify:
                     notify("evidence", cwe=cwe)
                 review_batch(args, snapshot, manifest, pairs, destination / cwe.lower(), libraries, jars,
-                             notify=notify, persist=persist if notify else None)
+                             notify=notify, persist=persist if notify or stop_requested else None,
+                             stop_requested=stop_requested)
                 persist()
     finally:
         if previous_image is None:
