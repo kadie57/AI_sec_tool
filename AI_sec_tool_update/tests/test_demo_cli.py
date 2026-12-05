@@ -70,7 +70,7 @@ class DemoCliTests(unittest.TestCase):
         self.assertEqual([ref["file"] for ref in record["citations"]], ["Example.java", "helpers/Helper.java"])
         self.assertEqual(record["joern_displayed_paths"], 1)
 
-    def test_path_planner_records_outside_citation_as_unknown(self):
+    def test_path_planner_rejects_citations_outside_evidence(self):
         warning_ref = {"file_id": "F0", "line": 1}
         missing_ref = {"file_id": "F2", "line": 3}
         row = {"alert": {"start_line": 1, "end_line": 1},
@@ -86,19 +86,38 @@ class DemoCliTests(unittest.TestCase):
             _, _, _, _, assess, _ = demo_cli.path_plan(args, Path("collection"), Path("source"),
                                                        Path("output"), [], [])
         with self.assertRaisesRegex(ValueError, "Citation outside provided code"):
-            demo_cli.path_review.assess_response(result, row)
-        assess(result, row)
-        record = {"cwe": "CWE-22"}
-        demo_cli.attach_result(record, row, result, Path("case-0001.json"))
-        self.assertEqual(record["status"], "reviewed")
-        self.assertEqual(record["verdict"], "UNKNOWN")
-        self.assertEqual(record["evidence_gap"], "citation_outside_evidence")
-        self.assertIn("F2:3", record["explanation"])
-        self.assertEqual(record["citations"], [{**warning_ref, "file": "Example.java"}])
-        self.assertNotIn("citation_rejection", record)
-        self.assertEqual(demo_cli.path_review.decode_response(result), response)
+            assess(result, row)
+        self.assertNotIn("assessment", result)
 
-    def test_path_live_verdict_conflicting_with_fixed_operand_returns_unknown(self):
+    def test_path_planner_keeps_valid_verdict_when_citation_audit_is_incomplete(self):
+        assignment, lookup, operation = ({"file_id": "F0", "line": line} for line in (1, 2, 3))
+        value = {"origin": "fixed_value", "supporting_steps": [
+            {**assignment, "role": "map_put_for_key"}, {**lookup, "role": "map_get_by_key"},
+        ]}
+        payload = {"file_operand_evidence": [{"api": operation, "path_operand": operation, "java_value": value}]}
+        source = ['paths.put("report", "local.txt");', 'String path = paths.get("report");',
+                  "Files.exists(Path.of(path));"]
+        row = {"alert": {"start_line": 3, "end_line": 3}, "helpers": [], "source": {"file_id": "F0", "lines": source}}
+        response = {"verdict": "LIKELY_FP", "explanation": "Đường dẫn lấy từ giá trị cố định.",
+                    "citations": [lookup, operation]}
+        result = {"request": {"prompt": serial(payload)},
+                  "ollama_response": {"done": True, "done_reason": "stop", "prompt_eval_count": 12,
+                                      "response": serial(response)}}
+        args = Namespace(joern_image=demo_cli.DEFAULT_IMAGE, benchmark_root=None)
+        with (patch.object(demo_cli.path_base, "export_evidence"),
+              patch.object(demo_cli.path_flow, "export_project_flows"),
+              patch.object(demo_cli.path_review, "plan", return_value=({}, {}))):
+            config, _, _, _, assess, _ = demo_cli.PLANNERS["CWE-22"](
+                args, Path("collection"), Path("source"), Path("output"), [], [],
+            )
+        self.assertEqual(demo_cli.path_review.check_citations(payload, response)["status"],
+                         "MISSING_DECISIVE_CITATIONS")
+        assess(result, row)
+        self.assertEqual(result["assessment"], response)
+        self.assertNotIn("evidence_failure_policy", config)
+        self.assertNotIn("evidence_gap", result)
+
+    def test_saved_path_strict_policy_downgrades_verdict_conflicting_with_fixed_operand(self):
         target = {"file_id": "F0", "line": 2, "api_line": 2, "owner": "java.io.File",
                   "method": "exists", "java_operand_value": {"origin": "fixed_value", "steps": []}}
         project = {"operations": [{"target": target, "paths": []}], "unverified_operand_count": 0}
@@ -114,6 +133,7 @@ class DemoCliTests(unittest.TestCase):
         self.assertEqual(result["assessment"]["verdict"], "UNKNOWN")
         self.assertEqual(result["assessment"]["citations"], response["citations"])
         self.assertEqual(result["evidence_gap"], "path_verdict_conflicts_with_verified_operands")
+        self.assertEqual(demo_cli.path_review.verify_saved_assessment(result, row, enforce_evidence=True), response)
 
     def test_sql_helper_is_pinned_and_kept_outside_the_scan_snapshot(self):
         raw = b"class Helper {}\n"
@@ -227,6 +247,7 @@ class DemoCliTests(unittest.TestCase):
             self.assertEqual(report["by_cwe"]["CWE-22"]["evidence_gaps"], 1)
             self.assertEqual(report["by_cwe"]["CWE-78"]["verdicts"]["LIKELY_TP"], 1)
             self.assertEqual([issue["issue_id"] for issue in report["issues"]], list(rule_by_id))
+            self.assertNotIn("evidence_failure_policy", read(output / "cwe-22" / "llm" / "manifest.json"))
 
 
 if __name__ == "__main__":

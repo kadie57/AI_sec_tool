@@ -8,14 +8,15 @@
       {% if phase == 'review_stopped' %}<p class="muted">Kết quả đã xử lý được giữ lại. Bạn có thể thẩm định tiếp các cảnh báo còn lại.</p>{% endif %}
       {% if report.scan and report.scan.state == 'COLLECTED' %}
         {% if label_score.scored %}
-          <p><strong>Khớp nhãn OWASP {{ label_score.matched }} / {{ label_score.scored }}</strong>
+          <p><strong>Khớp nhãn {{ label_name }} {{ label_score.matched }} / {{ label_score.scored }}</strong>
             <span class="muted">· {{ label_score.unknown }} UNKNOWN · {{ label_score.known }} cảnh báo có nhãn chuẩn</span></p>
           <p class="muted">Mẫu số gồm cảnh báo có nhãn chuẩn và đã có verdict, kể cả UNKNOWN.</p>
         {% elif label_score.known %}
-          <p class="muted">{{ label_score.known }} cảnh báo có nhãn OWASP. Đang chờ verdict để đối chiếu.</p>
+          <p class="muted">{{ label_score.known }} cảnh báo có nhãn {{ label_name }}. Đang chờ verdict để đối chiếu.</p>
         {% else %}
           <p class="muted">Chưa có nhãn tham chiếu được xác minh cho lượt này.</p>
         {% endif %}
+        {% if label_score.unmatched %}<p class="muted">{{ label_score.unmatched }} cảnh báo chưa ghép được với điểm tham chiếu {{ label_name }}.</p>{% endif %}
       {% endif %}
     </div>
     {% if run.active %}<progress {% if selection %}value="{{ done }}" max="{{ selection|length }}"{% endif %} aria-label="Tiến độ lượt phân tích"></progress>{% endif %}
@@ -25,6 +26,12 @@
       <input type="hidden" name="review_id" value="{{ run.progress.review_id }}">
       <button class="scan-stop" type="submit">Dừng thẩm định</button>
       <p class="scan-error" role="alert" data-form-error hidden></p>
+    </form>
+    {% endif %}
+    {% if not run.active %}
+    <form method="post" data-delete-run action="{{ url_for('scan.delete_run', name=run.name) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="scan-delete" type="submit">Xóa lượt chạy</button>
     </form>
     {% endif %}
     <dl class="scan-provenance">
@@ -84,6 +91,7 @@
             {% elif row.status == 'pending' %}<span>Chưa thẩm định</span>
             {% else %}
               {% if row.status == 'processing_error' %}<strong class="scan-error">Lỗi xử lý</strong>{% else %}<strong class="verdict">{{ row.verdict }}</strong>{% endif %}
+              {% if row.issue_id in label_verdicts %}<small class="muted">{{ label_verdicts[row.issue_id] }}</small>{% endif %}
               <details class="scan-result"><summary>Xem chi tiết</summary>
                 <p>{{ row.explanation }}</p>
                 {% if row.citations %}<ul>{% for ref in row.citations %}<li><code>{{ ref.file }}:{{ ref.line }}</code></li>{% endfor %}</ul>{% endif %}

@@ -1,4 +1,4 @@
-"""Score web review results against the exact OWASP BenchmarkJava snapshot."""
+"""Score web review results against verified benchmark snapshots."""
 
 from collections import Counter
 import csv
@@ -8,6 +8,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+
+from common.juliet_labels import score_juliet
 
 
 BENCHMARK_SAMPLE = re.compile(r"src/main/java/org/owasp/benchmark/testcode/BenchmarkTest[0-9]{5}\.java")
@@ -73,3 +75,30 @@ def owasp_scores(report, repo):
         total.update(stats)
         by_cwe.setdefault(key[1], Counter()).update(stats)
     return total, by_cwe
+
+
+def juliet_scores(report, dataset):
+    total, by_cwe, verdicts = Counter(), {}, {}
+    if report.get("scan", {}).get("state") != "COLLECTED":
+        return total, by_cwe, verdicts
+    try:
+        scored = score_juliet(dataset, report)
+    except (OSError, ValueError, KeyError, TypeError):
+        return total, by_cwe, verdicts
+
+    total["unmatched"] = len(scored["unmatched"])
+    for row in scored["matched"]:
+        stats = Counter(known=1)
+        outcome = row["outcome"]
+        if outcome in {"TP", "TN", "FP", "FN", "UNKNOWN_POS", "UNKNOWN_NEG"}:
+            stats["scored"] = 1
+            if outcome in {"TP", "TN"}:
+                stats["matched"] = 1
+                verdicts[row["issue_id"]] = "Khớp nhãn Juliet"
+            elif outcome in {"FP", "FN"}:
+                verdicts[row["issue_id"]] = "Lệch nhãn Juliet"
+            else:
+                stats["unknown"] = 1
+        total.update(stats)
+        by_cwe.setdefault(row["cwe"], Counter()).update(stats)
+    return total, by_cwe, verdicts

@@ -167,6 +167,9 @@ td:first-child { overflow-wrap: anywhere; }
 .scan-provenance dt { color: var(--muted); }
 .scan-provenance dd { margin: 0; }
 .scan-error { color: #971e1e; }
+.scan-delete { background: none; border: 0; color: #971e1e; padding: .2rem 0; font-size: .875rem; white-space: nowrap; }
+.scan-delete:hover { text-decoration: underline; }
+.scan-notice { color: var(--teal); margin-block-end: 1rem; }
 .scan-form-message { margin-inline: 1.15rem; }
 .scan-selection { margin: 0 1.15rem 1rem; padding: .5rem .75rem .65rem; border: 1px solid var(--line); border-radius: .45rem; }
 .scan-selection legend { padding-inline: .3rem; font-weight: 650; }

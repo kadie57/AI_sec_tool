@@ -11,6 +11,7 @@ from analyzers.command_injection.command_review_proof import diagnose_unknown, e
 from analyzers.command_injection.command_support import bind_child_environment
 from analyzers.command_injection.run_command_review import (
     CONTEXTUAL_LAYOUT, assess, command_schema, contextual_evidence, load_collection, plan_requests, prepare_evidence,
+    refine_snapshot_callers,
 )
 from common.run_io import save_json
 
@@ -360,6 +361,82 @@ class CommandCitationTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17 is required")
 class CommandReviewTest(unittest.TestCase):
+    def test_snapshot_caller_proof_requires_the_typed_call_and_cites_both_files(self):
+        sink = '''package javax.servlet.http;
+class Target {
+    void inspect(String text) throws Exception {
+        Runtime.getRuntime().exec("C:\\\\Windows\\\\System32\\\\cmd.exe /c echo " + text);
+    }
+}
+'''
+        caller = '''package javax.servlet.http;
+interface HttpServletRequest { String getParameter(String name); }
+class Caller {
+    void run(HttpServletRequest request) throws Exception {
+        String text = request.getParameter("fixture");
+        new Target().inspect(text);
+    }
+}
+'''
+        source = {"file_id": "F0", "path": "Target.java", "lines": sink.splitlines(),
+                  "sha256": sha256(sink.encode()).hexdigest()}
+        rows = {"issue": {"alert": {"issue_id": "issue", "start_line": 4, "end_line": 4},
+                          "scanner_api": None, "source": source}}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Caller.java").write_text(caller, encoding="utf-8")
+            hashes = {"Caller.java": sha256(caller.encode()).hexdigest()}
+            prepare_evidence(rows, root / "initial", [], value_evidence=True)
+            for line in (7, 6):
+                row = rows["issue"]
+                row["joern"] = {"status": "queried", "operands": [{"candidates": [{"nodes": [
+                    {"path": "Caller.java", "line": line, "node_type": "Identifier"},
+                    {"path": "Target.java", "line": 3, "node_type": "MethodParameterIn"},
+                ]}]}]}
+                checked = refine_snapshot_callers(rows, root, hashes, root / f"check-{line}", [], {})
+                self.assertEqual(checked["warnings_with_verified_input"], int(line == 6))
+        row = rows["issue"]
+        context = contextual_evidence(row["java_evidence"], row["helpers"])
+        self.assertTrue(any(path["value_origin"] == "unresolved" for path in context["paths"]))
+        verified, = [path for path in context["paths"] if path["Sink"]["effect"] == "interpreter_text"]
+        self.assertEqual(verified["Source"], [reference(5, "F1")])
+        self.assertEqual(verified["caller_transfer"], [
+            {**reference(6, "F1"), "kind": "caller_call"}, {**reference(3), "kind": "callee_parameter"},
+        ])
+
+    def test_first_matching_query_token_keeps_direct_request_provenance(self):
+        body = '''package javax.servlet.http;
+import java.util.StringTokenizer;
+interface HttpServletRequest { String getQueryString(); }
+class Example {
+    void run(HttpServletRequest request) throws Exception {
+        String text = "fixed";
+        var tokens = new StringTokenizer(QUERY, "&");
+        while (tokens.hasMoreTokens()) {
+            String token = tokens.nextToken();
+            if (token.startsWith("key=")) {
+                text = token.substring(4);
+                break;
+            }
+        }
+        Runtime.getRuntime().exec("C:\\\\Windows\\\\System32\\\\cmd.exe /c echo " + text);
+    }
+}
+'''
+        with TemporaryDirectory() as tmp:
+            for index, query in enumerate(('"key=fixed&" + request.getQueryString()', "request.getQueryString()")):
+                code = body.replace("QUERY", query)
+                source = {"file_id": "F0", "path": "Example.java", "lines": code.splitlines(),
+                          "sha256": sha256(code.encode()).hexdigest()}
+                row = {"alert": {"issue_id": "issue", "start_line": 15, "end_line": 15},
+                       "source": source, "scanner_api": None}
+                prepare_evidence({"issue": row}, Path(tmp) / f"evidence-{index}", [], value_evidence=True)
+                paths = contextual_evidence(row["java_evidence"])["paths"]
+                verified = [path for path in paths if path["Sink"]["effect"] == "interpreter_text"]
+                self.assertEqual(len(verified), index)
+                if verified:
+                    self.assertEqual(verified[0]["Source"], [reference(7)])
+
     def test_cookie_lookup_preserves_input_and_default_through_helper_to_builder_slot(self):
         body = """package javax.servlet.http;
 import java.net.URLDecoder;

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -10,16 +11,17 @@ from secrets import compare_digest, token_urlsafe
 import shutil
 from uuid import uuid4
 
-from flask import Blueprint, abort, current_app, jsonify, render_template, request, session, url_for
+from flask import Blueprint, abort, current_app, flash, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.exceptions import RequestEntityTooLarge
 
 import demo_cli
 from common.run_io import redact, save_json
-from .benchmark_labels import BENCHMARK_SAMPLE, benchmark_root, owasp_scores
+from .benchmark_labels import BENCHMARK_SAMPLE, benchmark_root, juliet_scores, owasp_scores
 from .run_data import CATEGORIES, artifact, read_object
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+JULIET_DATASET = PROJECT_ROOT / "runs" / "juliet-final-holdout24"
 WEB_RUN = re.compile(r"web-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}")
 REVIEW_ID = re.compile(r"[a-f0-9]{32}")
 BENCHMARK_COMMIT = "a452b3aafd232245d0753e54eb243d6651f8ef96"
@@ -49,19 +51,41 @@ def make_build_profiles():
     if benchmark.is_dir() and plan.is_file():
         profiles["owasp"] = ("OWASP BenchmarkJava", ["--java-release", "8", "--classpath-plan", str(plan),
                               "--benchmark-root", str(benchmark), "--benchmark-commit", BENCHMARK_COMMIT])
+    jar = JULIET_DATASET / "lib" / "servlet-api.jar"
+    manifest = read_object(JULIET_DATASET / "selection.json")
+    expected = manifest.get("file_sha256", {}).get("lib/servlet-api.jar")
+    if expected and jar.is_file() and sha256(jar.read_bytes()).hexdigest() == expected:
+        profiles["juliet"] = ("Juliet Java 1.3", ["--java-release", "8", "--scan-sources", "src/testcases",
+                                             "--java-classpath", str(jar)])
     return profiles
+
+
+def juliet_project_root(source):
+    candidates = (source, source.parent) if source.name == "src" else (source,)
+    for candidate in candidates:
+        cases, support = candidate / "src" / "testcases", candidate / "src" / "testcasesupport"
+        if (support / "IO.java").is_file() and any(path.is_dir() for path in cases.glob("CWE*")):
+            return candidate
+    return None
 
 
 def resolve_build_profile(source, requested, profiles):
     if requested == "auto":
         files = list(source.rglob("*.java"))
-        is_benchmark = bool(files) and all(BENCHMARK_SAMPLE.fullmatch(file.relative_to(source).as_posix())
-                                           for file in files)
-        requested = "owasp" if is_benchmark else "java"
+        if juliet_project_root(source):
+            requested = "juliet"
+        elif files and all(BENCHMARK_SAMPLE.fullmatch(file.relative_to(source).as_posix()) for file in files):
+            requested = "owasp"
+        else:
+            requested = "java"
     if requested not in profiles:
         if requested == "owasp":
             raise ValueError("Backend thiếu thư mục BenchmarkJava hoặc cấu hình thư viện OWASP.")
+        if requested == "juliet":
+            raise ValueError("Backend thiếu thư viện Servlet đã xác minh của bộ Juliet.")
         raise ValueError("Cấu hình Java không khả dụng.")
+    if requested == "juliet" and juliet_project_root(source) is None:
+        raise ValueError("Chọn thư mục bộ Juliet hoặc thư mục src chứa cả testcases và testcasesupport.")
     return requested
 
 
@@ -102,7 +126,10 @@ def save_upload(files, target):
 
 
 def lock_run(directory):
-    handle = (directory / ".worker.lock").open("a")
+    try:
+        handle = (directory / ".worker.lock").open("a")
+    except FileNotFoundError:
+        return None
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -152,12 +179,17 @@ def live_history(root):
         if run := web_run(root, p.name):
             report, progress = run["report"], run["progress"]
             rows = report.get("by_cwe", {})
+            try:
+                updated = (artifact(p, "progress.json") or p).stat().st_mtime
+            except FileNotFoundError:
+                continue
             runs.append({"name": run["name"], "display": run["meta"]["source_name"], "live": True, "cwe": "",
+                         "active": run["active"],
                          "categories": [key for key, row in rows.items() if row["findings"]],
                          "saved": sum(row["reviewed"] for row in rows.values()),
                          "total": sum(row["findings"] for row in rows.values()),
                          "done": progress.get("phase") == "review_done" and report.get("state") == "COMPLETED",
-                         "updated": (artifact(p, "progress.json") or p).stat().st_mtime})
+                         "updated": updated})
     return runs
 
 
@@ -165,6 +197,7 @@ def register(app, root):
     routes = Blueprint("scan", __name__, url_prefix="/scans")
     profiles = make_build_profiles()
     benchmark = benchmark_root()
+    juliet_dataset = JULIET_DATASET
     default_token = os.getenv("SONAR_TOKEN", "")
     jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="security-review")
 
@@ -234,12 +267,12 @@ def register(app, root):
             source_name = save_upload(request.files.getlist("files"), upload)
             source = upload / source_name
             profile = resolve_build_profile(source, request.form.get("profile", "auto"), profiles)
+            if profile == "juliet":
+                source = juliet_project_root(source)
         except (OSError, ValueError) as error:
             shutil.rmtree(directory)
             return jsonify(error=redact(str(error))), 400
         args = demo_cli.cli_parser().parse_args([str(source), "--out", str(directory), *profiles[profile][1]])
-        save_json(directory / "web-run.json", {"version": 1, "source_name": source_name, "profile": profile})
-
         def scan(notify):
             try:
                 report = demo_cli.scan_run(args, token, notify=notify, prepared_output=True)
@@ -247,7 +280,13 @@ def register(app, root):
             finally:
                 shutil.rmtree(upload)
 
-        start(directory, lock_run(directory), "scan_queued", scan, token=token)
+        handle = lock_run(directory)
+        try:
+            save_json(directory / "web-run.json", {"version": 1, "source_name": source_name, "profile": profile})
+            start(directory, handle, "scan_queued", scan, token=token)
+        except Exception:
+            handle.close()
+            raise
         return jsonify(url=url_for("scan.detail", name=name)), 202
 
     def view_data(name):
@@ -260,10 +299,17 @@ def register(app, root):
         rows = report.get("issues", [])
         statuses = {"reviewed": None, "pending": "Chưa thẩm định", "processing_error": "Lỗi xử lý",
                     "insufficient_evidence": "UNKNOWN"}
-        profile = profiles.get(run["meta"]["profile"], (run["meta"]["profile"],))
-        label_score, label_scores_by_cwe = owasp_scores(report, benchmark)
+        profile_key = run["meta"]["profile"]
+        profile = profiles.get(profile_key, (profile_key,))
+        if profile_key == "juliet":
+            label_name = "Juliet"
+            label_score, label_scores_by_cwe, label_verdicts = juliet_scores(report, juliet_dataset)
+        else:
+            label_name, label_verdicts = "OWASP", {}
+            label_score, label_scores_by_cwe = owasp_scores(report, benchmark)
         return dict(run=run, report=report, rows=rows, phase_labels=PHASES, statuses=statuses, build_profile=profile[0],
                     label_score=label_score, label_scores_by_cwe=label_scores_by_cwe,
+                    label_name=label_name, label_verdicts=label_verdicts,
                     categories=CATEGORIES, selection=selection, csrf=form_token(),
                     done=sum(row["issue_id"] in selection and row.get("status") != "pending" for row in rows))
 
@@ -319,5 +365,30 @@ def register(app, root):
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()
         return jsonify(url=url_for("scan.detail", name=name)), 202
+
+    @routes.post("/<name>/delete")
+    def delete_run(name):
+        check_form_token(request.form)
+        run = require_run(name)
+        directory = run["directory"]
+        handle = lock_run(directory)
+        if handle is None:
+            if not directory.is_dir():
+                abort(404)
+            abort(409, "Lượt phân tích đang chạy. Hãy dừng lượt thẩm định trước khi xóa.")
+        with handle:
+            trash = root / ".trash"
+            trash.mkdir(mode=0o700, exist_ok=True)
+            if trash.is_symlink():
+                abort(409, "Thư mục thùng rác không hợp lệ.")
+            target = trash / name
+            if target.exists() or target.is_symlink():
+                abort(409, "Thùng rác đã có một lượt trùng tên.")
+            try:
+                directory.rename(target)
+            except FileNotFoundError:
+                abort(404)
+        flash("Đã chuyển lượt chạy vào thùng rác cục bộ.", "scan-delete")
+        return redirect(url_for("index"), code=303)
 
     app.register_blueprint(routes)

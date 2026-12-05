@@ -11,6 +11,8 @@ Thư mục này tập hợp bản sao mã Java, danh sách ca, cảnh báo đã 
 
 Hai lượt Juliet pilot dùng cùng một snapshot Java. Các collection `reference-only`, `findsecbugs` và `sonarqube` lưu ba nguồn cảnh báo riêng. Bộ đối chứng ba tệp dùng nhãn và tọa độ lập trước trên mã tổng hợp.
 
+[Tập Juliet bổ sung](juliet/final-holdout24/README.md) gồm 24 ca ngoài các họ Juliet đã dùng, với 56 điểm tham chiếu. Snapshot đã chuẩn bị nằm ở `runs/juliet-final-holdout24`.
+
 [`owasp/used-samples.json`](owasp/used-samples.json) liệt kê mã mẫu trong hai collection OWASP đã lưu. [`owasp/expectedresults-used.csv`](owasp/expectedresults-used.csv) trích nhãn chính thức cho các mã đó. Khi lập tập OWASP mới, có thể dùng danh sách mã để loại các ca đã xuất hiện trong hai collection này. Nhãn tham chiếu dùng để chấm kết quả sau khi chạy.
 
 ## Lệnh chạy từ cấu trúc hiện tại

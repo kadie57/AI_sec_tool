@@ -18,15 +18,18 @@ final class CommandValueEvidence {
     private final CommandLocalFlow flow;
     private final java.util.Map<java.net.URI, String> sourceNames;
     private final Set<String> stringResources;
+    private final List<TreePath> callerSites;
 
     CommandValueEvidence(Trees trees, ToLongFunction<Tree> line, java.util.Map<java.net.URI, String> sourceNames,
                          PathFactoryDispatch factory, Set<String> pinnedResources, Set<String> stringResources,
-                         boolean directoryReadOnlyInSnapshot) {
+                         boolean directoryReadOnlyInSnapshot, List<TreePath> callerSites) {
         this.trees = trees;
         this.line = line;
         this.sourceNames = sourceNames;
         this.stringResources = stringResources;
-        this.flow = new CommandLocalFlow(trees, sourceNames.keySet(), factory, pinnedResources, directoryReadOnlyInSnapshot);
+        this.callerSites = callerSites;
+        this.flow = new CommandLocalFlow(trees, sourceNames.keySet(), factory, pinnedResources,
+                                         directoryReadOnlyInSnapshot, callerSites);
     }
 
     private static TreePath unwrap(TreePath path) {
@@ -174,15 +177,31 @@ final class CommandValueEvidence {
                 String role = transformation(path), location = coordinate(path);
                 return role.isEmpty() || location.isEmpty() ? "" : role + ":" + location;
             }).filter(ref -> !ref.isEmpty()).distinct().collect(Collectors.joining(","));
+        var callerTransfer = new LinkedHashSet<String>();
+        for (var caller : callerSites) {
+            if (!origin.equals("http_input_in_value") || !value.steps().contains(caller)) continue;
+            var target = trees.getElement(caller);
+            for (var step : value.steps()) {
+                if (step.getLeaf() instanceof VariableTree && trees.getElement(step) instanceof VariableElement param
+                        && param.getKind() == ElementKind.PARAMETER && param.getEnclosingElement().equals(target)) {
+                    callerTransfer.add("caller_call:" + coordinate(caller));
+                    callerTransfer.add("callee_parameter:" + coordinate(step));
+                }
+            }
+        }
         return String.join("\t", "VALUE", kind, Integer.toString(index), Integer.toString(slot),
                            origin, source, sources, steps, conditions, effect, String.join(",", resources),
-                           control, recordChildPrograms ? String.join(",", childPrograms) : "", transformations, gap);
+                           control, recordChildPrograms ? String.join(",", childPrograms) : "", transformations, gap,
+                           String.join(",", callerTransfer));
     }
 
     private boolean interpreter(Object executable, Object option) {
         if (!(executable instanceof String program) || !(option instanceof String flag)) return false;
         String normalized = program.toLowerCase(Locale.ROOT);
-        if (Set.of("cmd", "cmd.exe").contains(normalized)) return flag.equalsIgnoreCase("/c");
+        if (Set.of("cmd", "cmd.exe").contains(normalized)
+                || normalized.replace('\\', '/').matches("[a-z]:/windows/(system32|syswow64)/cmd\\.exe")) {
+            return flag.equalsIgnoreCase("/c");
+        }
         return Set.of("sh", "bash", "dash", "ksh", "zsh", "/bin/sh", "/bin/bash", "/usr/bin/sh").contains(program)
             && flag.equals("-c");
     }
@@ -197,7 +216,7 @@ final class CommandValueEvidence {
             if (prefix != null) {
                 var tokens = new StringTokenizer(prefix);
                 if (!tokens.hasMoreTokens()) return "program_selection";
-                if (tokens.countTokens() == 2 && " \t\n\r\f".indexOf(prefix.charAt(prefix.length() - 1)) >= 0
+                if (tokens.countTokens() >= 2 && " \t\n\r\f".indexOf(prefix.charAt(prefix.length() - 1)) >= 0
                         && interpreter(tokens.nextToken(), tokens.nextToken())) return "interpreter_text";
             }
         }

@@ -265,7 +265,7 @@ def sql_plan(args, collection, snapshot, output, libraries, jars):
                             confirmed_jdbc_values_only=True, path_snippets=True, structured_sink_evidence=True,
                             show_jdbc_value_gaps=True)
     config = sql_review.configuration(bind_warning_citation=True, prompt_profile=SQL_PROFILE)
-    config["show_jdbc_value_gaps"] = True
+    config.update(show_jdbc_value_gaps=True, evidence_failure_policy="unknown")
     config["evidence_version"] = read(flow / "manifest.json")["version"]
     system, schema = sql_review.PROMPT_PROFILES[SQL_PROFILE]
     assess = partial(sql_review.assess_response, bind_warning_citation=True, enforce_evidence=True)
@@ -280,8 +280,7 @@ def path_plan(args, collection, snapshot, output, libraries, jars):
     config, items = path_review.plan(flow / "path_evidence.jsonl", path_review.GROUNDED_PROFILE,
                                      evidence_layout=path_review.CITATION_LAYOUT)
     config["evidence_version"] = path_flow.VALUE_PROJECT_VERSION
-    assess = partial(path_review.assess_response, enforce_evidence=True)
-    return config, items, path_review.GROUNDED_PROMPT, path_review.PATH_SCHEMA, assess, {}
+    return config, items, path_review.GROUNDED_PROMPT, path_review.PATH_SCHEMA, path_review.assess_response, {}
 
 
 def command_review_items(rows, *, system=COMMAND_PROMPT, crosscheck_joern=False):
@@ -298,7 +297,8 @@ def command_review_items(rows, *, system=COMMAND_PROMPT, crosscheck_joern=False)
 assess_command_review = partial(command.assess, enforce_evidence=True)
 
 
-def command_plan(args, collection, snapshot, output, libraries, jars, *, profile=COMMAND_DEFAULT_PROFILE):
+def command_plan(args, collection, snapshot, output, libraries, jars, *, profile=COMMAND_DEFAULT_PROFILE,
+                 refine_callers=True):
     scan, rows, hashes = command.load_collection(collection, snapshot)
     support = (command_support.load_support(args.benchmark_root, args.benchmark_commit, rows)
                if args.benchmark_root else {})
@@ -319,6 +319,13 @@ def command_plan(args, collection, snapshot, output, libraries, jars, *, profile
         else:
             joern["status"] = "completed"
             rows = candidate_rows
+            if refine_callers:
+                try:
+                    joern["snapshot_callers"] = command.refine_snapshot_callers(
+                        rows, snapshot, scan["source_hashes"], evidence.parent / "snapshot-callers", libraries, support,
+                    )
+                except FAILURES as error:
+                    joern["snapshot_callers"] = {"status": "verification_error", "error": redact(str(error))}
         save_json(graph / "summary.json", joern)
         command.write_evidence(rows, evidence.parent)
     evidence_hash = sha256(evidence.read_bytes()).hexdigest()
@@ -443,8 +450,7 @@ def review_batch(args, snapshot, manifest, pairs, output, libraries, jars, *,
 
     if stop_requested and stop_requested():
         return
-    config.update(mode="live", evidence_failure_policy="unknown", analysis_id=manifest["analysis_id"],
-                  ce_task_id=manifest["ce_task_id"])
+    config.update(mode="live", analysis_id=manifest["analysis_id"], ce_task_id=manifest["ce_task_id"])
     for _, record in pairs:
         record["review_config"] = {key: config[key] for key in ("version", "prompt_profile", "evidence_layout",
                                                                "request_profile", "evidence_version", "prompt_sha256",

@@ -51,6 +51,8 @@ def proof_roles(row, path, child=None):
     if path["value_origin"] == "http_input_in_value":
         roles["http_source"] = source
         roles["value_transfer"] = transfer or steps or ([operand] if operand in source or operand in path["Steps"] else [])
+        for ref in path.get("caller_transfer", []):
+            roles.setdefault(ref["kind"], []).append({key: ref[key] for key in ("file_id", "line")})
         if sink["effect"] == "environment":
             roles["program_lookup"] = [child["program_lookup"]] if child else []
             roles["child_use"] = [child["reference"]] if child else []
@@ -318,7 +320,12 @@ def explain_review(row, result):
         role = EFFECT_DESCRIPTION.get(sink["effect"])
         if role:
             statement += f" Vai trò đã xác minh là {role}."
-        transfer = proof_roles(row, path)["value_transfer"]
+        roles = proof_roles(row, path)
+        if "caller_call" in roles:
+            calls = ", ".join(map(location_text, roles["caller_call"]))
+            parameters = ", ".join(map(location_text, roles["callee_parameter"]))
+            statement += f" Lời gọi tại {calls} truyền giá trị qua tham số nhận tại {parameters}."
+        transfer = roles["value_transfer"]
         statement += " Các bước truyền giá trị ở " + ", ".join(map(location_text, transfer[:4])) + "."
         if sink["effect"] == "environment":
             cited = {coordinate(ref) for ref in assessment["citations"]}

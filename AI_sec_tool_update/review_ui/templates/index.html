@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block scripts %}<script defer src="{{ url_for('static', filename='scan.js') }}"></script>{% endblock %}
 {% block content %}
 <div class="page-heading">
   <div>
@@ -7,6 +8,10 @@
   </div>
   <a class="scan-primary" href="{{ url_for('scan.new') }}">Quét mã nguồn mới</a>
 </div>
+
+{% for message in get_flashed_messages(category_filter=["scan-delete"]) %}
+<p class="scan-notice" role="status">{{ message }}</p>
+{% endfor %}
 
 <div class="stats" aria-label="Tổng quan lượt phân tích">
   <article><span>Tổng lượt chạy</span><strong>{{ all_count }}</strong></article>
@@ -33,7 +38,7 @@
   </div>
   <div class="table-wrap">
     <table>
-      <thead><tr><th scope="col">Lượt chạy</th><th scope="col">Nhóm lỗi</th><th scope="col">Ca có kết quả lưu</th><th scope="col">Giờ lưu manifest</th></tr></thead>
+      <thead><tr><th scope="col">Lượt chạy</th><th scope="col">Nhóm lỗi</th><th scope="col">Ca có kết quả lưu</th><th scope="col">Giờ lưu manifest</th><th scope="col">Thao tác</th></tr></thead>
       <tbody>
       {% for run in runs %}
       <tr>
@@ -52,9 +57,17 @@
           </div>
         </td>
         <td class="date">{{ run.updated | local_time }}</td>
+        <td>
+          {% if run.live and not run.active %}
+          <form method="post" data-delete-run action="{{ url_for('scan.delete_run', name=run.name) }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button class="scan-delete" type="submit" aria-label="Xóa lượt chạy {{ run.display }} {{ run.name }}">Xóa lượt chạy</button>
+          </form>
+          {% endif %}
+        </td>
       </tr>
       {% else %}
-      <tr><td colspan="4" class="empty">Chưa có lượt chạy phù hợp.</td></tr>
+      <tr><td colspan="5" class="empty">Chưa có lượt chạy phù hợp.</td></tr>
       {% endfor %}
       </tbody>
     </table>

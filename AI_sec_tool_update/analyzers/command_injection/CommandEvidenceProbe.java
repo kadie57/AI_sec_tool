@@ -56,14 +56,14 @@ public class CommandEvidenceProbe {
 
         Sites(CompilationUnitTree unit, Trees trees, Types types, Map<java.net.URI, String> sourceNames,
               PathFactoryDispatch factory, Set<String> pinnedResources, Set<String> stringResources,
-              boolean directoryReadOnlyInSnapshot) {
+              boolean directoryReadOnlyInSnapshot, List<TreePath> callerSites) {
             this.unit = unit;
             this.trees = trees;
             this.types = types;
             this.positions = trees.getSourcePositions();
             this.values = Boolean.getBoolean("command.valueEvidence")
                 ? new CommandValueEvidence(trees, this::firstLine, sourceNames, factory, pinnedResources, stringResources,
-                                           directoryReadOnlyInSnapshot) : null;
+                                           directoryReadOnlyInSnapshot, callerSites) : null;
         }
 
         private long line(long position) {
@@ -273,12 +273,34 @@ public class CommandEvidenceProbe {
                 if (fields[1].equals("1")) stringResources.add(fields[0]);
             }
             boolean directoryReadOnlyInSnapshot = !hasDirectoryWriter(trees, units);
+            var callers = callerSites(trees, filesByUnit);
             for (var unit : units) {
                 if (unit.getSourceFile().toUri().equals(primary.toUri())) {
                     new Sites(unit, trees, types, sourceNames, factory, resources, stringResources,
-                              directoryReadOnlyInSnapshot).scan(unit, null);
+                              directoryReadOnlyInSnapshot, callers).scan(unit, null);
                 }
             }
         }
+    }
+
+    private static List<TreePath> callerSites(Trees trees, Map<CompilationUnitTree, String> units) throws java.io.IOException {
+        var index = System.getProperty("command.snapshotCallerSites");
+        if (index == null) return List.of();
+        var allowed = Set.copyOf(Files.readAllLines(Path.of(index), StandardCharsets.UTF_8));
+        var result = new java.util.ArrayList<TreePath>();
+        for (var entry : units.entrySet()) {
+            if (entry.getValue().equals("F0")) continue;
+            var unit = entry.getKey();
+            new TreePathScanner<Void, Void>() {
+                @Override public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
+                    long offset = trees.getSourcePositions().getStartPosition(unit, tree);
+                    if (offset >= 0 && allowed.contains(entry.getValue() + "\t" + unit.getLineMap().getLineNumber(offset))) {
+                        result.add(getCurrentPath());
+                    }
+                    return super.visitMethodInvocation(tree, unused);
+                }
+            }.scan(unit, null);
+        }
+        return result;
     }
 }

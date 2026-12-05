@@ -22,6 +22,7 @@ def plan_arm(args, manifest, collection, libraries, root, *, joern):
                               command_joern=joern, joern_image=args.joern_image)
     config, items, system, schema, assess, deferred = command_plan(
         options, collection, args.source_root, root, libraries, (), profile=args.prompt_profile,
+        refine_callers=args.arm == "B",
     )
     plan = read(root / "review-plan.json")["cases"]
     if len(plan) != len(items) + len(deferred):

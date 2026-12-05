@@ -14,6 +14,7 @@ final class CommandLocalFlow {
     private enum Input { ARRAY, PARAMETER_VALUES, MAP, NAMES, HEADERS, COOKIES, COOKIE }
     private enum ByteStage { TEXT, BASE64, UNKNOWN }
     private record Bytes(boolean fromInput, String textPrefix, String environmentPrefix, ByteStage stage) {}
+    private record TokenizedText(String delimiters) {}
     private record QueryField(Tree read, String key) {}
     private enum OffsetKind { NAME, VALUE, SEPARATOR }
     private record QueryOffset(QueryField field, OffsetKind kind) {
@@ -103,9 +104,11 @@ final class CommandLocalFlow {
         }
 
         void invalidate(Value value) {
+            if (value.data() == Input.COOKIES || value.data() == Input.COOKIE) {
+                variables.values().removeIf(stored -> stored.data() == Input.COOKIES || stored.data() == Input.COOKIE);
+            }
             if (value.data() == Input.ARRAY || value.data() == Input.PARAMETER_VALUES
-                    || value.data() == Input.MAP || value.data() == Input.COOKIES || value.data() == Input.COOKIE
-                    || value.data() instanceof Bytes) {
+                    || value.data() == Input.MAP || value.data() instanceof Bytes || value.data() instanceof TokenizedText) {
                 variables.values().removeIf(stored -> stored.data() == value.data());
             }
             if (value.data() instanceof Allocation allocation) {
@@ -132,16 +135,18 @@ final class CommandLocalFlow {
     private final PathFactoryDispatch factory;
     private final Set<String> pinnedResources;
     private final boolean directoryReadOnlyInSnapshot;
+    private final List<TreePath> callerSites;
     private final Map<Tree, TreePath> consultedMethods = new LinkedHashMap<>();
 
     CommandLocalFlow(Trees trees, Set<java.net.URI> availableSources, PathFactoryDispatch factory,
-                     Set<String> pinnedResources, boolean directoryReadOnlyInSnapshot) {
+                     Set<String> pinnedResources, boolean directoryReadOnlyInSnapshot, List<TreePath> callerSites) {
         this.trees = trees;
         this.positions = trees.getSourcePositions();
         this.availableSources = availableSources;
         this.factory = factory;
         this.pinnedResources = pinnedResources;
         this.directoryReadOnlyInSnapshot = directoryReadOnlyInSnapshot;
+        this.callerSites = callerSites;
     }
 
     Collection<TreePath> consultedMethods() { return consultedMethods.values(); }
@@ -171,13 +176,58 @@ final class CommandLocalFlow {
     }
 
     private List<State> before(TreePath scope, TreePath call) {
+        return before(scope, call, List.of(new State()));
+    }
+
+    private List<State> before(TreePath scope, TreePath call, List<State> initial) {
         if (scope.getLeaf() instanceof MethodTree method && method.getBody() != null) {
-            return block(child(scope, method.getBody()), List.of(new State()), call, null, MAX_DEPTH);
+            return block(child(scope, method.getBody()), initial, call, null, MAX_DEPTH);
         }
         if (scope.getLeaf() instanceof LambdaExpressionTree lambda && lambda.getBody() instanceof BlockTree body) {
             return block(child(scope, body), List.of(new State()), call, null, MAX_DEPTH);
         }
         return List.of(new State());
+    }
+
+    private boolean exactCaller(TreePath site, MethodInvocationTree invocation, ExecutableElement target) {
+        var modifiers = target.getModifiers();
+        if (modifiers.contains(Modifier.STATIC) || modifiers.contains(Modifier.PRIVATE) || modifiers.contains(Modifier.FINAL)
+                || target.getEnclosingElement().getModifiers().contains(Modifier.FINAL)) return true;
+        if (!(invocation.getMethodSelect() instanceof MemberSelectTree member)) return false;
+        var receiver = unwrap(child(child(site, member), member.getExpression()));
+        return target.getEnclosingElement().equals(factory.constructed(receiver));
+    }
+
+    private List<State> fromCallers(TreePath scope, TreePath sink) {
+        if (!(scope.getLeaf() instanceof MethodTree method) || !(trees.getElement(scope) instanceof ExecutableElement target)
+                || target.isVarArgs()) return List.of();
+        var allowed = callerSites.stream().filter(site -> target.equals(trees.getElement(site))).toList();
+        var result = new ArrayList<State>();
+        for (var call : allowed) {
+            var invocation = (MethodInvocationTree) call.getLeaf();
+            if (invocation.getArguments().size() != method.getParameters().size() || !exactCaller(call, invocation, target)) continue;
+            var caller = call.getParentPath();
+            while (caller != null && !(caller.getLeaf() instanceof MethodTree || caller.getLeaf() instanceof LambdaExpressionTree)) {
+                caller = caller.getParentPath();
+            }
+            if (caller == null || !(caller.getLeaf() instanceof MethodTree)) continue;
+            for (var reached : before(caller, call)) {
+                var input = new State();
+                for (int i = 0; i < method.getParameters().size(); i++) {
+                    var parameter = child(scope, method.getParameters().get(i));
+                    if (!type(parameter, "java.lang.String")) continue;
+                    var argument = value(child(call, invocation.getArguments().get(i)), reached, MAX_DEPTH);
+                    if (inputText(argument)) {
+                        input.assign(trees.getElement(parameter), constrainEnvironment(argument, reached).at(call).at(parameter));
+                    }
+                }
+                if (!input.variables.isEmpty()) {
+                    consultedMethods.putIfAbsent(caller.getLeaf(), caller);
+                    result.addAll(before(scope, sink, List.of(input)));
+                }
+            }
+        }
+        return result.size() <= MAX_STATES ? result : List.of();
     }
 
     private List<State> block(TreePath block, List<State> states, TreePath stop, List<Value> returns, int depth) {
@@ -373,8 +423,12 @@ final class CommandLocalFlow {
             for (var state : states) alternatives.addAll(switchCase(path, choice, state, returns, depth));
             return alternatives.size() <= MAX_STATES ? alternatives : List.of(new State());
         }
-        if (tree instanceof WhileLoopTree loop && !hasLoopJump(loop.getStatement())) {
-            return boundedLoop(path, loop.getCondition(), loop.getStatement(), List.of(), states, returns, depth - 1);
+        if (tree instanceof WhileLoopTree loop) {
+            var selected = firstMatchingToken(path, loop, states, depth);
+            if (selected != null) return selected;
+            if (!hasLoopJump(loop.getStatement())) {
+                return boundedLoop(path, loop.getCondition(), loop.getStatement(), List.of(), states, returns, depth - 1);
+            }
         }
         if (tree instanceof ForLoopTree loop && !hasLoopJump(loop.getStatement())) {
             for (var initializer : loop.getInitializer()) {
@@ -464,6 +518,76 @@ final class CommandLocalFlow {
                 return Boolean.TRUE.equals(left) || Boolean.TRUE.equals(right);
             }
         }.scan(body, null));
+    }
+
+    private TreePath callReceiver(TreePath path, String owner, String name, int arity) {
+        path = unwrap(path);
+        if (path.getLeaf() instanceof MethodInvocationTree call && call.getArguments().size() == arity
+                && call.getMethodSelect() instanceof MemberSelectTree member
+                && trees.getElement(path) instanceof ExecutableElement method
+                && method.getEnclosingElement().toString().equals(owner) && method.getSimpleName().contentEquals(name)) {
+            return unwrap(child(child(path, member), member.getExpression()));
+        }
+        return null;
+    }
+
+    /** Follow a typed tokenizer loop that selects the suffix of the first matching token. */
+    private List<State> firstMatchingToken(TreePath path, WhileLoopTree loop, List<State> states, int depth) {
+        if (!(loop.getStatement() instanceof BlockTree body) || body.getStatements().size() != 2
+                || !(body.getStatements().get(0) instanceof VariableTree token) || token.getInitializer() == null
+                || !(body.getStatements().get(1) instanceof IfTree guard) || guard.getElseStatement() != null
+                || !(guard.getThenStatement() instanceof BlockTree matched) || matched.getStatements().size() != 2
+                || !(matched.getStatements().get(1) instanceof BreakTree stop) || stop.getLabel() != null
+                || !(matched.getStatements().get(0) instanceof ExpressionStatementTree update)
+                || !(update.getExpression() instanceof AssignmentTree assignment)
+                || !(assignment.getVariable() instanceof IdentifierTree)) return null;
+        var bodyPath = child(path, body);
+        var tokenPath = child(bodyPath, token);
+        var hasToken = callReceiver(child(path, loop.getCondition()), "java.util.StringTokenizer", "hasMoreTokens", 0);
+        var nextToken = callReceiver(child(tokenPath, token.getInitializer()), "java.util.StringTokenizer", "nextToken", 0);
+        if (hasToken == null || nextToken == null || !(hasToken.getLeaf() instanceof IdentifierTree)
+                || !(nextToken.getLeaf() instanceof IdentifierTree)) return null;
+        var tokenizer = trees.getElement(hasToken);
+        if (tokenizer == null || !tokenizer.equals(trees.getElement(nextToken))) return null;
+
+        var guardPath = child(bodyPath, guard);
+        var condition = unwrap(child(guardPath, guard.getCondition()));
+        var updatePath = child(child(child(guardPath, matched), update), assignment);
+        var suffix = unwrap(child(updatePath, assignment.getExpression()));
+        var tested = callReceiver(condition, "java.lang.String", "startsWith", 1);
+        var sliced = callReceiver(suffix, "java.lang.String", "substring", 1);
+        var tokenSymbol = trees.getElement(tokenPath);
+        if (tested == null || sliced == null || tokenSymbol == null || !tokenSymbol.equals(trees.getElement(tested))
+                || !tokenSymbol.equals(trees.getElement(sliced))) return null;
+        var prefix = ((MethodInvocationTree) condition.getLeaf()).getArguments().get(0);
+        var offset = ((MethodInvocationTree) suffix.getLeaf()).getArguments().get(0);
+        if (!(prefix instanceof LiteralTree start) || !(start.getValue() instanceof String key) || key.isEmpty()
+                || !(offset instanceof LiteralTree index) || !Integer.valueOf(key.length()).equals(index.getValue())) return null;
+        var target = trees.getElement(child(updatePath, assignment.getVariable()));
+        if (target == null || (target.getKind() != ElementKind.LOCAL_VARIABLE && target.getKind() != ElementKind.PARAMETER)) {
+            return null;
+        }
+
+        var exits = new ArrayList<State>();
+        for (var state : states) {
+            var input = value(hasToken, state, depth - 1);
+            if (!(input.data() instanceof TokenizedText tokens)) {
+                state.forget();
+                exits.add(state);
+                continue;
+            }
+            state.invalidate(input);
+            var noMatch = state.copy();
+            noMatch.conditions.add(new Condition(condition, false));
+            exits.add(noMatch);
+            if (key.chars().noneMatch(c -> tokens.delimiters().indexOf(c) >= 0)) {
+                state.conditions.add(new Condition(condition, true));
+                state.assign(target, input.withData(new InputText("", false)).at(path).at(tokenPath)
+                    .at(condition).at(updatePath));
+                exits.add(state);
+            }
+        }
+        return exits.size() <= MAX_STATES ? exits : List.of(new State());
     }
 
     /** Summarize a cookie-name lookup whose first match assigns a local and exits the loop. */
@@ -673,6 +797,11 @@ final class CommandLocalFlow {
         if (tree instanceof ArrayAccessTree access) {
             var array = value(child(path, access.getExpression()), state, depth - 1);
             var index = value(child(path, access.getIndex()), state, depth - 1);
+            var elementType = trees.getTypeMirror(path);
+            if (array.data() == Input.COOKIES && index.data() instanceof Integer i && i >= 0
+                    && elementType != null && CommandEvidenceProbe.isCookie(elementType.toString())) {
+                return array.withData(Input.COOKIE).at(path);
+            }
             if ((array.data() == Input.ARRAY || array.data() == Input.PARAMETER_VALUES) && type(path, "java.lang.String")) {
                 return array.withData(new InputText("", array.data() != Input.PARAMETER_VALUES, "")).at(path);
             }
@@ -888,6 +1017,12 @@ final class CommandLocalFlow {
         if (call.getClassBody() != null) return Value.unknown();
         if (!(trees.getElement(path) instanceof ExecutableElement constructor)
                 || !(constructor.getEnclosingElement() instanceof TypeElement type)) return Value.unknown();
+        if (type.getQualifiedName().contentEquals("java.util.StringTokenizer") && args.size() == 2
+                && args.get(0).value().data() instanceof InputText text && text.query() != null && text.query().key() == null
+                && args.get(1).value().data() instanceof String delimiters
+                && !delimiters.isEmpty()) {
+            return args.get(0).value().withData(new TokenizedText(delimiters)).at(path);
+        }
         if (type.getQualifiedName().contentEquals("java.lang.String") && args.size() == 1 && byteArrayUnary(constructor)
                 && args.get(0).value().data() instanceof Bytes bytes) {
             boolean restored = bytes.stage() == ByteStage.TEXT;
@@ -1243,7 +1378,9 @@ final class CommandLocalFlow {
                                 boolean runtime, boolean string, boolean varargs) {
         consultedMethods.clear();
         var alternatives = new ArrayList<Alternative>();
-        for (var state : before(scope, call)) {
+        var reached = new ArrayList<>(before(scope, call));
+        if (runtime && !callerSites.isEmpty()) reached.addAll(fromCallers(scope, call));
+        for (var state : reached) {
             if (call.getLeaf() instanceof MethodInvocationTree invocation
                     && invocation.getMethodSelect() instanceof MemberSelectTree member) {
                 value(child(child(call, member), member.getExpression()), state, MAX_DEPTH);

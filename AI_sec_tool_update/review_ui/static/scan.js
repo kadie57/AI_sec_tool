@@ -1,5 +1,11 @@
 "use strict";
 
+document.addEventListener("submit", (event) => {
+    if (event.target.matches("[data-delete-run]") && !window.confirm("Chuyển lượt chạy này vào thùng rác cục bộ?")) {
+        event.preventDefault();
+    }
+});
+
 async function sendScanForm(form, data) {
     if (form.getAttribute("aria-busy") === "true") return;
     const button = form.querySelector("button[type=submit]");

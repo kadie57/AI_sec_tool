@@ -14,7 +14,7 @@ from common.ollama_review import MODEL, SCHEMA, digest
 from common.run_io import save_json
 from review_ui.app import create_app
 from review_ui import benchmark_labels
-from review_ui.web_scan import resolve_build_profile
+from review_ui.web_scan import lock_run, resolve_build_profile
 
 
 class WebScanTest(unittest.TestCase):
@@ -51,6 +51,53 @@ class WebScanTest(unittest.TestCase):
         self.assertEqual(resolve_build_profile(self.root, "java", profiles), "java")
         with self.assertRaisesRegex(ValueError, "thiếu thư mục BenchmarkJava"):
             resolve_build_profile(self.root, "auto", {"java": None})
+
+    def test_juliet_upload_uses_servlet_classpath_for_both_folder_choices(self):
+        dataset = self.root / "prepared-juliet"
+        jar = dataset / "lib/servlet-api.jar"
+        jar.parent.mkdir(parents=True)
+        jar.write_bytes(b"pinned fixture jar")
+        save_json(dataset / "selection.json", {"file_sha256": {"lib/servlet-api.jar": sha256(jar.read_bytes()).hexdigest()}})
+        with patch("review_ui.web_scan.JULIET_DATASET", dataset):
+            self.client = create_app(self.root).test_client()
+        page = self.client.get("/scans/new").get_data(as_text=True)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
+        self.assertIn("Juliet Java 1.3", page)
+        observed = []
+
+        def scan(args, token, *, notify, prepared_output):
+            observed.append((args.java_release, args.java_classpath, args.scan_sources,
+                             (args.source / "src/testcasesupport/IO.java").is_file()))
+            return {}
+
+        with patch.object(demo_cli, "scan_run", side_effect=scan):
+            for prefix in ("juliet-final-holdout24/src", "src"):
+                response = self.client.post("/scans", data={
+                    "csrf": csrf, "profile": "auto", "sonar_token": "test-token",
+                    "files": [(BytesIO(b"class Example {}"), f"{prefix}/testcases/CWE89_Test/Example.java"),
+                              (BytesIO(b"class IO {}"), f"{prefix}/testcasesupport/IO.java")],
+                })
+                self.assertEqual(response.status_code, 202)
+                self.assertIn("Juliet Java 1.3", self.wait(response.json["url"]))
+        self.assertEqual(observed, [(8, [jar], Path("src/testcases"), True)] * 2)
+
+    def test_delete_idle_web_run_moves_artifacts_out_of_history(self):
+        with patch.object(demo_cli, "scan_run", return_value={"scan_error": "test scan failure"}):
+            url = self.start().json["url"]
+            self.assertIn("Xóa lượt chạy", self.wait(url))
+        name = url.rsplit("/", 1)[1]
+        directory = self.root / name
+        save_json(directory / "report.json", {"state": "SCAN_FAILED"})
+        self.assertIn(url + "/delete", self.client.get("/").get_data(as_text=True))
+        self.assertEqual(self.client.post(url + "/delete").status_code, 400)
+        with lock_run(directory):
+            self.assertEqual(self.client.post(url + "/delete", data={"csrf": self.csrf}).status_code, 409)
+        response = self.client.post(url + "/delete", data={"csrf": self.csrf}, follow_redirects=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Đã chuyển lượt chạy vào thùng rác", response.get_data(as_text=True))
+        self.assertNotIn(name, response.get_data(as_text=True))
+        self.assertTrue((self.root / ".trash" / name / "report.json").is_file())
+        self.assertEqual(self.client.get(url).status_code, 404)
 
     def test_label_counts_include_unknown_and_skip_pending_errors_and_unverified_files(self):
         name = "web-20261202T000000Z-123456789abc"
@@ -97,6 +144,49 @@ class WebScanTest(unittest.TestCase):
                 self.assertIn("Khớp nhãn OWASP 2 / 4", page)
                 self.assertIn("1 UNKNOWN · 6 cảnh báo có nhãn chuẩn", page)
                 self.assertIn("Khớp nhãn 1 / 2", page)
+
+    def test_juliet_label_counts_follow_saved_progress_for_the_verified_snapshot(self):
+        dataset = self.root / "juliet"
+        dataset.mkdir()
+        path = "src/testcases/CWE89_Test/Example.java"
+        labels = dataset / "reference_labels.csv"
+        labels.write_text("case_id,path,evaluation_cwe,match_lines,real_vulnerability,method,official_cwe\n"
+                          + "".join(f"test,{path},CWE-89,{line};{line + 1},true,site,CWE-89\n"
+                                    for line in (10, 20, 30, 40)), encoding="utf-8")
+        hashes = {path: "verified-snapshot"}
+        save_json(dataset / "selection.json", {"file_sha256": hashes,
+                  "reference_sha256": sha256(labels.read_bytes()).hexdigest()})
+        name = "web-20261205T000000Z-123456789abc"
+        directory = self.root / name
+        save_json(directory / "web-run.json", {"version": 1, "profile": "juliet", "source_name": "juliet"})
+        save_json(directory / "progress.json", {"phase": "ollama", "cwe": "CWE-89"})
+        cases = [(10, "reviewed", "LIKELY_TP"), (20, "reviewed", "LIKELY_FP"),
+                 (30, "pending", None), (40, "processing_error", "UNKNOWN"), (90, "reviewed", "LIKELY_TP")]
+        rows = [{"issue_id": str(line), "file": path, "cwe": "CWE-89", "supported": True, "status": status,
+                 "verdict": verdict, "rule": "rule", "line": line, "message": "Sonar finding"}
+                for line, status, verdict in cases]
+        rows[0].update(line=9, end_line=10)
+        report = {"scan": {"state": "COLLECTED", "source_hashes": hashes, "analysis_id": "juliet"},
+                  "issues": rows, "by_cwe": {}, "total_findings": len(rows), "outside_scope": 0}
+        report_path = directory / "report.json"
+        save_json(report_path, report)
+        with patch("review_ui.web_scan.JULIET_DATASET", dataset):
+            client = create_app(self.root).test_client()
+        url = f"/scans/{name}"
+        with lock_run(directory):
+            page = client.get(url).get_data(as_text=True)
+            self.assertIn("Khớp nhãn Juliet 1 / 2", page)
+            self.assertIn("Lệch nhãn Juliet", page)
+            self.assertIn("1 cảnh báo chưa ghép được", page)
+            rows[2].update(status="reviewed", verdict="UNKNOWN")
+            save_json(report_path, report)
+            progress = client.get(url + "/progress").get_json()
+            self.assertTrue(progress["active"])
+            self.assertIn("Khớp nhãn Juliet 1 / 3", progress["html"])
+            self.assertIn("1 UNKNOWN · 4 cảnh báo có nhãn chuẩn", progress["html"])
+            report["scan"]["source_hashes"] = {path: "different-snapshot"}
+            save_json(report_path, report)
+            self.assertIn("Chưa có nhãn tham chiếu được xác minh", client.get(url + "/progress").json["html"])
 
     def test_scan_then_review_only_selected_alerts_and_reload(self):
         warning_rules = {

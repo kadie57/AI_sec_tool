@@ -54,7 +54,7 @@ def create_app(runs_root=None, reviews_db=None):
                    and (not query or query.casefold() in (run["name"] + " " + run.get("display", "")).casefold())]
         complete = sum(run.get("done", run["saved"] == run["total"]) for run in runs)
         return render_template("index.html", runs=visible, cwe=cwe, query=query,
-                               categories=data.CATEGORIES, all_count=len(runs),
+                               categories=data.CATEGORIES, all_count=len(runs), csrf=web_scan.form_token(),
                                complete=complete, incomplete=len(runs) - complete)
 
     @app.route("/runs/<path:name>", methods=["GET", "POST"])

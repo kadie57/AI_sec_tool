@@ -25,7 +25,7 @@ from common.source_text import mask_java
 from .command_evidence_ids import (
     EVIDENCE_PROFILE, EVIDENCE_PROMPT, EVIDENCE_SCHEMA, EVIDENCE_VERSION, evidence_schema, resolve_evidence,
 )
-from .command_focused_review import load_focused_run, plan_focused_reviews
+from .command_focused_review import load_focused_run, plan_focused_reviews, review_candidates
 from .command_path_review import add_citation_guidance, validate_paths, verified_child_uses
 from .command_project_flow import candidate_context, prepare_project_flows
 from .command_replay import classification_outcome, replay_reviews
@@ -197,7 +197,9 @@ def parse_sites(output, line_count, support=None):
                 raise ValueError("Thiếu API tương ứng với bằng chứng về giá trị lệnh.")
             (_, role, index, slot, origin, argument, source_lines, step_lines, branch_lines, effect, resource_names,
              environment_control, child_programs, transforms, *diagnostics) = fields
-            environment_gap, = diagnostics or [""]
+            if len(diagnostics) > 2:
+                raise ValueError("Định dạng chẩn đoán giá trị lệnh không hợp lệ.")
+            environment_gap, caller_transfer = (diagnostics + ["", ""])[:2]
             index, slot = int(index), int(slot)
             file, argument = reference(argument)
             sources, steps = references(source_lines), references(step_lines)
@@ -278,6 +280,18 @@ def parse_sites(output, line_count, support=None):
                     value["environment_transformations"] = transformations
             elif programs:
                 value["child_program_candidates"] = programs
+            if caller_transfer:
+                transfer = []
+                for item in caller_transfer.split(","):
+                    kind, point = item.split(":", 1)
+                    name, line = reference(point)
+                    if ((name, line) not in steps or kind not in {"caller_call", "callee_parameter"}
+                            or (kind == "callee_parameter") != (name == "F0")):
+                        raise ValueError("Lời gọi và tham số nhận nằm ngoài đường Java đã xác minh.")
+                    transfer.append({"kind": kind, "path": name, "line": line})
+                if origin != "http_input_in_value" or {ref["kind"] for ref in transfer} != {"caller_call", "callee_parameter"}:
+                    raise ValueError("Thiếu lời gọi hoặc tham số nhận trên đường Java liên tệp.")
+                value["caller_transfer"] = transfer
             for label, refs in (("support_sources", sources), ("support_steps", steps)):
                 if external := [{"path": name, "line": n} for name, n in refs if name != "F0"]:
                     value[label] = external
@@ -322,9 +336,10 @@ def select_evidence(row, sites, errors):
     return result
 
 
-def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=None):
+def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=None, caller_sites=None):
     output.mkdir()
     support = support or {}
+    caller_sites = caller_sites or {}
     cache = {}
     with TemporaryDirectory(prefix="command-evidence-") as directory:
         stage = Path(directory)
@@ -342,20 +357,25 @@ def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=N
                      str(PROBE), str(VALUE_PROBE), str(LOCAL_FLOW), str(FACTORY_PROBE)],
                     output / "javac.log", 60, cwd=stage)
         jars = os.pathsep.join(entry["path"] for entry in classpath) or str(sources)
-        for index, row in enumerate(rows.values(), 1):
+        for index, (issue_id, row) in enumerate(rows.items(), 1):
             source = row["source"]
             name = source["path"]
-            if name not in cache:
+            sites = caller_sites.get(issue_id, ())
+            cache_key = name, sites
+            if cache_key not in cache:
                 snapshot = stage / Path(name).name
                 snapshot.write_text("\n".join(source["lines"]) + "\n", encoding="utf-8")
+                caller_index = stage / "snapshot-callers.tsv"
+                caller_index.write_text("".join(f"{file}\t{line}\n" for file, line in sites), encoding="utf-8")
                 trace = run_command(["java", "-Xmx384m", "-XX:-UsePerfData",
                                      f"-Dcommand.valueEvidence={str(value_evidence).lower()}",
+                                     f"-Dcommand.snapshotCallerSites={caller_index}",
                                      "-cp", str(classes), "CommandEvidenceProbe", str(snapshot),
                                      jars, str(sources), str(properties), str(resources),
                                      *(path for path in helper_paths if path != name)],
                                     output / f"java-{index:04d}.log", 60, cwd=stage)
-                cache[name] = parse_sites(trace, len(source["lines"]), support)
-            errors, sites = cache[name]
+                cache[cache_key] = parse_sites(trace, len(source["lines"]), support)
+            errors, sites = cache[cache_key]
             java = row["java_evidence"] = select_evidence(row, sites, errors)
             if value_evidence:
                 java["environment_analysis"] = "pinned_child_v1"
@@ -366,6 +386,57 @@ def prepare_evidence(rows, output, classpath, *, value_evidence=False, support=N
                 if links:
                     row["resource_links"] = links
     return write_evidence(rows, output)
+
+
+def refine_snapshot_callers(rows, snapshot, source_hashes, output, classpath, support):
+    """Use Joern locations to select snapshot callers and validate their Java argument transfers."""
+    candidates = {}
+    for issue_id, row in rows.items():
+        context = contextual_evidence(row["java_evidence"], row.get("helpers", ()), row.get("resource_links", ()))
+        if review_candidates(context, check_proof=True)[0]:
+            continue
+        path = row["source"]["path"]
+        sites = set()
+        for operand in row.get("joern", {}).get("operands", []):
+            for candidate in operand["candidates"]:
+                nodes = candidate["nodes"]
+                for caller, parameter in zip(nodes, nodes[1:]):
+                    if (parameter["path"] == path and parameter["node_type"] == "MethodParameterIn"
+                            and caller["path"] != path and caller["path"] in source_hashes):
+                        sites.add((caller["path"], caller["line"]))
+        if 0 < len(sites) <= 8:
+            candidates[issue_id] = tuple(sorted(sites))
+
+    summary = {"warnings_checked": len(candidates), "warnings_with_verified_input": 0}
+    if not candidates:
+        return summary
+    snapshot = snapshot.resolve()
+    files = dict(support)
+    for relative in sorted({path for sites in candidates.values() for path, _ in sites}):
+        file = (snapshot / relative).resolve()
+        if (not file.is_relative_to(snapshot) or file.relative_to(snapshot).as_posix() != relative
+                or file.suffix != ".java" or any(char in relative for char in "\t\r\n")):
+            raise ValueError(f"Đường dẫn caller nằm ngoài snapshot Java: {relative}")
+        raw = file.read_bytes()
+        expected = source_hashes[relative]
+        if sha256(raw).hexdigest() != expected:
+            raise ValueError(f"Caller khác bản mã đã quét: {relative}")
+        files[relative] = {"path": relative, "sha256": expected, "java": True,
+                           "lines": mask_java(raw.decode("utf-8")).splitlines()}
+
+    checked = {key: dict(rows[key]) for key in candidates}
+    prepare_evidence(checked, output, classpath, value_evidence=True, support=files, caller_sites=candidates)
+    verified = {}
+    for key, row in checked.items():
+        context = contextual_evidence(row["java_evidence"], row.get("helpers", ()), row.get("resource_links", ()))
+        reviewable, reason = review_candidates(context, check_proof=True)
+        if reviewable and reason == "input_execution_path" and any(
+            ref["file_id"] != "F0" for path in reviewable for ref in path["Source"]
+        ):
+            verified[key] = row
+    rows.update(verified)
+    summary["warnings_with_verified_input"] = len(verified)
+    return summary
 
 
 def write_evidence(rows, output):
@@ -473,6 +544,11 @@ def contextual_evidence(java, helpers=(), resource_links=()):
         }
         if "environment_index" in value:
             path["Sink"]["environment_index"] = value["environment_index"]
+        if value.get("caller_transfer"):
+            path["caller_transfer"] = [
+                {"kind": ref["kind"], "file_id": "F0" if ref["path"] == "F0" else file_ids[ref["path"]], "line": ref["line"]}
+                for ref in value["caller_transfer"]
+            ]
         if value.get("program_resources"):
             path["program_resource_ids"] = [file_ids[name] for name in value["program_resources"]]
         if value.get("environment_gap"):
